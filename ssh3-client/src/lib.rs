@@ -1942,6 +1942,12 @@ async fn build_proxy_jump_tunnel(
             crate::proxy_jump::tunneled_packet_size(outer, index).map_err(|reason| {
                 Ssh3ClientError::Io(io::Error::new(io::ErrorKind::InvalidInput, reason))
             })?;
+        // The local transport of the hop level rides one reference step
+        // above the packet size of its level: a hop that serves long
+        // connection ids (the C reference) costs more of the datagram budget
+        // than the ladder books, and the tunneled connection would never
+        // reach the destination (`hop_transport_size`).
+        let hop_transport_size = crate::proxy_jump::hop_transport_size(hop_packet_size);
         // The hop is dialed directly: it must not recurse into the chain
         // the destination carries.
         hop_config.proxy_jump = None;
@@ -1955,7 +1961,7 @@ async fn build_proxy_jump_tunnel(
             &hop_config,
             default_browser_opener,
             Some(remote),
-            Some(hop_packet_size),
+            Some(hop_transport_size),
         )
         .await?;
         let conversation = hop_client.conversation.clone();

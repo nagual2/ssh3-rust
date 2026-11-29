@@ -7,7 +7,9 @@
 //! budget follows the reference implementation: every level of the chain
 //! eats [`TUNNEL_DATAGRAM_OVERHEAD`] bytes of the datagram budget of the
 //! level below it, so the outermost connection takes a bigger initial
-//! packet and the chain is refused when it no longer fits.
+//! packet and the chain is refused when it no longer fits. The local
+//! transport of a hop level rides one step above the size of its level
+//! ([`hop_transport_size`]).
 
 use std::net::SocketAddr;
 
@@ -133,6 +135,28 @@ pub fn tunneled_packet_size(outer_size: u16, level: usize) -> Result<u16, String
     Ok(size as u16)
 }
 
+/// Returns the initial QUIC packet size of the local transport of a hop
+/// level: the packet size of the level plus one step of headroom, capped at
+/// the QUIC maximum.
+///
+/// The reference ladder books [`TUNNEL_DATAGRAM_OVERHEAD`] per level for the
+/// QUIC header of the hop and the datagram frame that carries the packet of
+/// the level below. The transport of this client accounts for both bounds
+/// conservatively (the 4-byte packet number, the varint bound of the frame
+/// header), so a level costs 30 bytes plus the length of the connection id
+/// the hop hands out. A Go hop (4-byte ids) fits the step with room to
+/// spare; a hop that serves 20-byte ids (the C reference) costs 50 bytes,
+/// two more than the ladder books, and the 1200-byte Initial of the tunneled
+/// level no longer fits the datagram budget: the connection never reaches
+/// the destination. One extra step covers both directions of the tunnel - it
+/// grows the datagram budget of the local transport and the
+/// `max_udp_payload_size` announced to the hop, which caps the size of the
+/// packets the hop relays back. The step is an addition of this
+/// implementation: the reference dials a hop with the size of its level.
+pub fn hop_transport_size(hop_packet_size: u16) -> u16 {
+    (hop_packet_size as usize + TUNNEL_DATAGRAM_OVERHEAD).min(MAX_QUIC_PACKET_SIZE as usize) as u16
+}
+
 /// Resolves the address a hop of the chain is dialed at: the port defaults
 /// to the ssh3 port of the client.
 pub async fn resolve_hop_addr(host: &str, port: Option<u16>) -> std::io::Result<SocketAddr> {
@@ -154,8 +178,8 @@ pub async fn resolve_hop_addr(host: &str, port: Option<u16>) -> std::io::Result<
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_QUIC_PACKET_SIZE, TUNNEL_DATAGRAM_OVERHEAD, parse_jump_hops, tunnel_outer_size,
-        tunneled_packet_size,
+        MAX_QUIC_PACKET_SIZE, TUNNEL_DATAGRAM_OVERHEAD, hop_transport_size, parse_jump_hops,
+        tunnel_outer_size, tunneled_packet_size,
     };
 
     /// The chain parses the way the ssh(1) canon and the reference parser
@@ -214,5 +238,29 @@ mod tests {
         assert!(tunneled_packet_size(MAX_QUIC_PACKET_SIZE, 6).is_err());
         // The deepest working chain of the maximum outer size.
         assert_eq!(tunneled_packet_size(MAX_QUIC_PACKET_SIZE, 5).unwrap(), 1212);
+    }
+
+    /// The local transport of a hop level rides one step above the size of
+    /// its level, capped at the QUIC maximum: the headroom covers a hop that
+    /// serves connection ids longer than the reference ladder books (the
+    /// interop scenario through a C hop is the live proof).
+    #[test]
+    fn the_hop_transport_rides_one_step_of_headroom() {
+        // The ladder of a chain of the minimum base: the hop of a chain of
+        // one, the inner hop of a chain of two.
+        assert_eq!(hop_transport_size(tunnel_outer_size(1200, 1)), 1296);
+        assert_eq!(
+            hop_transport_size(tunneled_packet_size(tunnel_outer_size(1200, 2), 1).unwrap()),
+            1296
+        );
+        // The headroom never leaves the QUIC maximum.
+        assert_eq!(
+            hop_transport_size(MAX_QUIC_PACKET_SIZE),
+            MAX_QUIC_PACKET_SIZE
+        );
+        assert_eq!(
+            hop_transport_size(MAX_QUIC_PACKET_SIZE - TUNNEL_DATAGRAM_OVERHEAD as u16 + 1),
+            MAX_QUIC_PACKET_SIZE
+        );
     }
 }
