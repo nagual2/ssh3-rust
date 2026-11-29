@@ -3294,6 +3294,514 @@ mod tests {
             .as_ref()
     }
 
+    /// Reason reported when the C reference implementation cannot be built.
+    #[cfg(unix)]
+    const C_REPO_UNAVAILABLE: &str =
+        "the C reference repository is not available (set SSH3_C_REPO)";
+
+    /// Reason why the C reference implementation is unavailable.
+    ///
+    /// The first reason wins: every scenario that needs the C peers reports
+    /// the same cause, so the log stays consistent.
+    #[cfg(unix)]
+    static C_UNAVAILABLE_REASON: Mutex<Option<String>> = Mutex::new(None);
+
+    /// Records why the C reference implementation cannot be used.
+    #[cfg(unix)]
+    fn set_c_unavailable(reason: impl Into<String>) {
+        let mut guard = C_UNAVAILABLE_REASON.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(reason.into());
+        }
+    }
+
+    /// Returns the reason why the C reference implementation is unavailable.
+    #[cfg(unix)]
+    fn c_unavailable_reason() -> String {
+        C_UNAVAILABLE_REASON
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| C_REPO_UNAVAILABLE.to_string())
+    }
+
+    /// The client and the server binaries of the C reference.
+    #[cfg(unix)]
+    struct CInteropBinaries {
+        client: PathBuf,
+        server: PathBuf,
+    }
+
+    /// Recognizes a checkout of the C reference repository.
+    ///
+    /// The two markers span the build entry point and the client of the
+    /// project, so an unrelated directory named `ssh3-c` does not pass.
+    #[cfg(unix)]
+    fn is_c_reference_repo(path: &Path) -> bool {
+        path.join("CMakeLists.txt").is_file() && path.join("app/ssh3_client.c").is_file()
+    }
+
+    /// The root of this workspace: the directory that carries the `target`
+    /// directory the C build rides in (the parent of the crate manifest).
+    ///
+    /// The `repo_root` helper of the Go harness names the directory above
+    /// the workspace (the peers of that wave live out of the checkout); the
+    /// C build stays inside the checkout, so this one is the workspace
+    /// itself.
+    #[cfg(unix)]
+    fn workspace_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .canonicalize()
+            .unwrap()
+    }
+
+    /// Root of the C reference repository that the cross-implementation
+    /// suite builds its peers from.
+    ///
+    /// The location comes from `SSH3_C_REPO`. When that is unset, the
+    /// canonical `ssh3-c` checkout is probed next to this workspace; `None`
+    /// means the C repository is not available, and the interop scenarios
+    /// skip instead of failing.
+    #[cfg(unix)]
+    fn ssh3_c_repo_root() -> Option<PathBuf> {
+        if let Ok(configured) = std::env::var("SSH3_C_REPO") {
+            let path = PathBuf::from(configured);
+            if is_c_reference_repo(&path) {
+                return Some(path.canonicalize().unwrap_or(path));
+            }
+            set_c_unavailable(format!(
+                "SSH3_C_REPO={} does not look like the C repository (no CMakeLists.txt and app/ssh3_client.c)",
+                path.display()
+            ));
+            return None;
+        }
+        let workspace = workspace_root();
+        let candidates = [
+            workspace.join("ssh3-c"),
+            workspace.join("../ssh3-c"),
+            workspace.join("../../ssh3-c"),
+        ];
+        let found = candidates.into_iter().find_map(|candidate| {
+            let candidate = candidate.canonicalize().ok()?;
+            is_c_reference_repo(&candidate).then_some(candidate)
+        });
+        if found.is_none() {
+            set_c_unavailable(C_REPO_UNAVAILABLE);
+        }
+        found
+    }
+
+    /// Locates a CMake product inside the out-of-tree build directory.
+    ///
+    /// The single-config generators (Makefiles, Ninja) leave the products at
+    /// the top level; the multi-config layouts keep the per-config sub-
+    /// directory, so the probe walks the common shapes.
+    #[cfg(unix)]
+    fn find_c_binary(build_dir: &Path, name: &str) -> Option<PathBuf> {
+        let candidates = [
+            build_dir.join(name),
+            build_dir.join("Release").join(name),
+            build_dir.join("Debug").join(name),
+            build_dir.join("app").join(name),
+            build_dir.join("src").join(name),
+        ];
+        candidates.into_iter().find(|path| path.is_file())
+    }
+
+    /// The out-of-tree build directory of the C reference, under the
+    /// `target` directory of this workspace.
+    ///
+    /// CMake pins the source directory of a build directory in its cache and
+    /// refuses to configure it for another checkout (`does not match the
+    /// source used to generate cache`). A cache generated for another
+    /// checkout is the stale product of a previous run, so it is discarded
+    /// instead of turning every C scenario into a skip.
+    #[cfg(unix)]
+    fn c_build_dir(c_root: &Path) -> PathBuf {
+        let build_dir = workspace_root().join("target/ssh3-c-build");
+        let cache = fs::read_to_string(build_dir.join("CMakeCache.txt")).unwrap_or_default();
+        let pinned = cache
+            .lines()
+            .find_map(|line| line.strip_prefix("CMAKE_HOME_DIRECTORY:INTERNAL="))
+            .and_then(|pinned| fs::canonicalize(pinned).ok());
+        if pinned.is_some_and(|pinned| pinned != c_root) {
+            let _ = fs::remove_dir_all(&build_dir);
+        }
+        build_dir
+    }
+
+    /// Builds the client and the server of the C reference out of tree.
+    ///
+    /// The build directory lives under the `target` directory of this
+    /// workspace: the C tree itself is never written (the reference build
+    /// stays out of the source checkout). Returns `None` when the build
+    /// could not be performed or failed; the cause is recorded so the
+    /// interop scenarios can report it instead of failing with an opaque
+    /// panic.
+    #[cfg(unix)]
+    fn build_c_binaries(c_root: &Path) -> Option<(PathBuf, PathBuf)> {
+        let build_dir = c_build_dir(c_root);
+        let configure = match StdCommand::new("cmake")
+            .arg("-S")
+            .arg(c_root)
+            .arg("-B")
+            .arg(&build_dir)
+            .arg("-DCMAKE_BUILD_TYPE=Release")
+            .output()
+        {
+            Ok(output) => output,
+            Err(err) => {
+                set_c_unavailable(format!("cmake is not usable: {err}"));
+                return None;
+            }
+        };
+        if !configure.status.success() {
+            set_c_unavailable(format!(
+                "cmake configure failed: {}",
+                String::from_utf8_lossy(&configure.stderr).trim()
+            ));
+            return None;
+        }
+
+        let build = StdCommand::new("cmake")
+            .arg("--build")
+            .arg(&build_dir)
+            .arg("--target")
+            .arg("ssh3")
+            .arg("ssh3-server")
+            .arg("--parallel")
+            .output();
+        let Ok(build) = build else {
+            set_c_unavailable("the cmake build invocation failed");
+            return None;
+        };
+        if !build.status.success() {
+            set_c_unavailable(format!(
+                "cmake build failed: {}",
+                String::from_utf8_lossy(&build.stderr).trim()
+            ));
+            return None;
+        }
+
+        let client = find_c_binary(&build_dir, "ssh3");
+        let server = find_c_binary(&build_dir, "ssh3-server");
+        match (client, server) {
+            (Some(client), Some(server)) => Some((client, server)),
+            (client, server) => {
+                set_c_unavailable(format!(
+                    "the C build did not produce the binaries (client found: {}, server found: {})",
+                    client.is_some(),
+                    server.is_some()
+                ));
+                None
+            }
+        }
+    }
+
+    /// The binaries of the C reference, built once for the whole suite.
+    #[cfg(unix)]
+    fn c_binaries() -> Option<&'static CInteropBinaries> {
+        static BINARIES: OnceLock<Option<CInteropBinaries>> = OnceLock::new();
+        BINARIES
+            .get_or_init(|| {
+                let c_root = ssh3_c_repo_root()?;
+                let (client, server) = build_c_binaries(&c_root)?;
+                Some(CInteropBinaries { client, server })
+            })
+            .as_ref()
+    }
+
+    /// Writes the PEM certificate pair the C server leg serves.
+    ///
+    /// The C daemon loads the `-c` certificate and the `-k` private key from
+    /// PEM files, so the pair of the in-process scenarios (a rustls config)
+    /// does not transfer: the fixture writes both files itself.
+    #[cfg(unix)]
+    fn write_c_server_certificate(directory: &Path) -> (PathBuf, PathBuf) {
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+                Ipv4Addr::LOCALHOST,
+            )));
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let certificate = params.self_signed(&key_pair).unwrap();
+        let cert_path = directory.join("c-server-cert.pem");
+        let key_path = directory.join("c-server-key.pem");
+        fs::write(&cert_path, certificate.pem()).unwrap();
+        fs::write(&key_path, key_pair.serialize_pem()).unwrap();
+        (cert_path, key_path)
+    }
+
+    /// The server config of an in-process destination that sits behind a
+    /// hop of a proxy jump chain.
+    ///
+    /// The datagrams of the tunnel cannot carry the MTU probes of the path
+    /// discovery (a probe past the datagram budget of the level above gets
+    /// refused by the peer and kills the forwarding channel), so the
+    /// shipped server posture rides here too: the shipped daemon keeps the
+    /// discovery off, and the in-process stand of the scenarios mirrors it.
+    #[cfg(unix)]
+    fn tunnel_destination_server_config() -> quinn::ServerConfig {
+        let mut config =
+            self_signed_server_config(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+                .unwrap()
+                .0;
+        // the transport of the shipped daemon: the datagram receive buffer
+        // of the server config and the discovery off (a probe of a tunneled
+        // level cannot ride the tunnel datagrams)
+        let mut transport = quinn::TransportConfig::default();
+        transport.datagram_receive_buffer_size(Some(65_535));
+        ssh3_quinn::disable_path_mtu_discovery(&mut transport);
+        config.transport = Arc::new(transport);
+        config
+    }
+
+    /// Spawns the C reference server.
+    ///
+    /// The daemon binds the given address with `-K` serving the authorized
+    /// identities; the readiness of the QUIC listener is probed through the
+    /// UDP port (a plain socket cannot bind beside the daemon), the same way
+    /// the forwarders of the Go harness are probed.
+    #[cfg(unix)]
+    async fn spawn_c_server(
+        bind_addr: &str,
+        home_dir: &Path,
+        authorized_identities_path: &Path,
+        cert_path: &Path,
+        key_path: &Path,
+        log_path: &Path,
+        extra_arguments: &[&str],
+    ) -> Option<tokio::process::Child> {
+        let binaries = c_binaries()?;
+        fs::create_dir_all(home_dir).unwrap();
+        let stderr_log = fs::File::create(log_path).unwrap();
+        let mut child = TokioCommand::new(&binaries.server)
+            .arg("-c")
+            .arg(cert_path)
+            .arg("-k")
+            .arg(key_path)
+            .arg("-l")
+            .arg(bind_addr)
+            .args(extra_arguments)
+            .arg("-K")
+            .arg(authorized_identities_path)
+            .env("HOME", home_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_log))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        let bind_port: u16 = bind_addr
+            .rsplit(':')
+            .next()
+            .and_then(|port| port.parse().ok())
+            .unwrap_or_else(|| panic!("invalid C server bind address {bind_addr}"));
+        let local_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, bind_port));
+        timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    let logs = fs::read_to_string(log_path).unwrap_or_default();
+                    panic!(
+                        "the C server exited before its listener was ready with status {status}\nlogs:\n{logs}"
+                    );
+                }
+
+                match UdpSocket::bind(local_addr) {
+                    Ok(socket) => drop(socket),
+                    Err(err) if err.kind() == io::ErrorKind::AddrInUse => break,
+                    Err(err) => panic!("could not probe the C server port {local_addr}: {err}"),
+                }
+
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        Some(child)
+    }
+
+    /// Runs the C reference client against a target.
+    ///
+    /// The `arguments` carry the forward and jump specifications the
+    /// scenario needs; the `command` words ride after the target operand.
+    /// The run rides `-n`: the client would otherwise arm the standard
+    /// input in its event loop, and a `/dev/null` stdin is not pollable
+    /// (epoll refuses a character device), which fails the console init of
+    /// the session phase. The output of the whole run is collected for the
+    /// assertions of the scenarios.
+    #[cfg(unix)]
+    async fn run_c_client(
+        home_dir: &Path,
+        private_key_path: &Path,
+        arguments: &[&str],
+        target: &str,
+        command: &[&str],
+    ) -> Option<std::process::Output> {
+        let binaries = c_binaries()?;
+        fs::create_dir_all(home_dir).unwrap();
+        Some(
+            timeout(
+                Duration::from_secs(30),
+                TokioCommand::new(&binaries.client)
+                    .arg("-insecure")
+                    .arg("-n")
+                    .arg("-i")
+                    .arg(private_key_path)
+                    .args(arguments)
+                    .arg(target)
+                    .args(command)
+                    .env("HOME", home_dir)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        )
+    }
+
+    /// The readiness probe of a spawned C client forwarder.
+    #[cfg(unix)]
+    enum CForwarderProbe {
+        /// The forwarder owns a local TCP listener (the `-L` forward) or the
+        /// server bound a reverse listener (the `-R` forward): a connection
+        /// succeeds once the socket is there.
+        TcpConnect(SocketAddr),
+        /// The forwarder owns a local UDP listener (the `-L udp://` forward)
+        /// or the server bound a reverse UDP listener: a plain socket cannot
+        /// bind beside it.
+        UdpBound(SocketAddr),
+    }
+
+    /// Spawns the C reference client as a forwarder.
+    ///
+    /// The `arguments` carry the `-N`/`-L`/`-R` shapes of the scenario; the
+    /// run holds the forwards, so the scenario kills the process when the
+    /// round trip is done. The readiness probe polls the socket the forward
+    /// binds, locally or on the server, so a run that dies before the
+    /// forward was up turns into a report instead of a hang.
+    #[cfg(unix)]
+    async fn spawn_c_client_forwarder(
+        home_dir: &Path,
+        private_key_path: &Path,
+        arguments: &[&str],
+        target: &str,
+        log_path: &Path,
+        probe: CForwarderProbe,
+    ) -> Option<tokio::process::Child> {
+        let binaries = c_binaries()?;
+        fs::create_dir_all(home_dir).unwrap();
+        let stderr_log = fs::File::create(log_path).unwrap();
+        let mut child = TokioCommand::new(&binaries.client)
+            .arg("-insecure")
+            .arg("-i")
+            .arg(private_key_path)
+            .args(arguments)
+            .arg(target)
+            .env("HOME", home_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_log))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    let logs = fs::read_to_string(log_path).unwrap_or_default();
+                    panic!(
+                        "the C client forwarder exited before the forward was reachable with status {status}\nlogs:\n{logs}"
+                    );
+                }
+
+                match &probe {
+                    CForwarderProbe::TcpConnect(addr) => {
+                        if TcpStream::connect(*addr).await.is_ok() {
+                            break;
+                        }
+                    }
+                    CForwarderProbe::UdpBound(addr) => match UdpSocket::bind(*addr) {
+                        Ok(socket) => drop(socket),
+                        Err(err) if err.kind() == io::ErrorKind::AddrInUse => break,
+                        Err(err) => {
+                            panic!("could not probe the forwarder port {addr}: {err}")
+                        }
+                    },
+                }
+
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        Some(child)
+    }
+
+    /// Spawns the Go CLI client as a reverse forwarder.
+    ///
+    /// The reference binds nothing locally for a `-R` forward: the server
+    /// binds the listener, so the readiness probe polls the server socket.
+    #[cfg(unix)]
+    async fn spawn_go_cli_reverse_forwarder(
+        home_dir: &Path,
+        url: &str,
+        private_key_path: &Path,
+        forward_spec: &str,
+        server_listener: SocketAddr,
+        log_path: &Path,
+    ) -> Option<tokio::process::Child> {
+        let binaries = go_cli_binaries()?;
+        fs::create_dir_all(home_dir.join(".ssh")).unwrap();
+        fs::create_dir_all(home_dir.join(".ssh3")).unwrap();
+        let stderr_log = fs::File::create(log_path).unwrap();
+        let mut child = TokioCommand::new(&binaries.client)
+            .arg("-insecure")
+            .arg("-privkey")
+            .arg(private_key_path)
+            .arg("-R")
+            .arg(forward_spec)
+            .arg(url)
+            .arg("sleep")
+            .arg("8")
+            .env("HOME", home_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_log))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    let logs = fs::read_to_string(log_path).unwrap_or_default();
+                    panic!(
+                        "go CLI reverse forwarder exited before the server bound the listener with status {status}\nlogs:\n{logs}"
+                    );
+                }
+
+                if TcpStream::connect(server_listener).await.is_ok() {
+                    break;
+                }
+
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        Some(child)
+    }
+
     #[cfg(unix)]
     pub(crate) fn reserve_udp_port() -> u16 {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -5168,6 +5676,7 @@ mod tests {
         "spawn_go_cli_server_with_args",
         "spawn_go_cli_tcp_forwarder",
         "spawn_go_cli_udp_forwarder",
+        "spawn_go_cli_reverse_forwarder",
         "run_go_cli_client",
         "run_go_cli_client_with_forwarded_agent",
         "run_go_cli_client_with_oidc",
@@ -6264,6 +6773,492 @@ mod tests {
         }
     }
 
+    /// The C reference client against the Rust server: the exec round trip
+    /// rides the Bearer JWT of the shared fixture, so the verdict of the
+    /// Rust server accepts the token of the C client and the session
+    /// carries the exit status and the output end to end.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn c_client_exec_round_trips_against_the_rust_server() {
+        let _guard = lock_go_binary_tests();
+        let fixture = create_auth_fixture(AuthKeyAlgorithm::Ed25519);
+        let username = fixture.username.clone();
+        let private_key_path = fixture.private_key_path.clone();
+        let authorized_identities_path = fixture.authorized_identities_path.clone();
+        let (server_config, _server_certificate) =
+            self_signed_server_config(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+                .unwrap();
+        let server_endpoint = quinn::Endpoint::server(
+            server_config,
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+        )
+        .unwrap();
+        let server_addr = server_endpoint.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let incoming = tokio::time::timeout(Duration::from_secs(5), server_endpoint.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let connection = tokio::time::timeout(Duration::from_secs(5), incoming)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut config = Ssh3ServerConfig::default();
+            config.require_authentication = true;
+            config.authorized_identity_paths = vec![authorized_identities_path.clone()];
+            config.default_user = Some("does-not-exist".to_string());
+            serve_connection(connection, config).await.unwrap();
+        });
+
+        let tempdir = TempDir::new().unwrap();
+        let Some(output) = run_c_client(
+            tempdir.path(),
+            &private_key_path,
+            &[],
+            &format!("{}@localhost:{}/ssh3-term", username, server_addr.port()),
+            &["echo", "hello from c to rust"],
+        )
+        .await
+        else {
+            skip_interop_with_reason(
+                "c_client_exec_round_trips_against_the_rust_server",
+                &c_unavailable_reason(),
+            );
+            return;
+        };
+
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+        assert_eq!(stdout, "hello from c to rust\n");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("refused"), "{output:?}");
+        assert!(!stderr.contains("the connection is gone"), "{output:?}");
+
+        if server_task.is_finished() {
+            server_task.await.unwrap();
+        } else {
+            server_task.abort();
+            let _ = server_task.await;
+        }
+    }
+
+    /// The Rust client against the C reference server: the exec round trip
+    /// is the B21 regression gate. The C server advertises its TLS session
+    /// parameters through the NST of the handshake; a `max_early_data_size`
+    /// of 16384 there (the pre-`f55b280` behaviour) makes rustls-QUIC
+    /// reject the handshake (RFC 9001, section 4.5), and this scenario is
+    /// the place where such a regression reports again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rust_client_exec_round_trips_against_the_c_server() {
+        let _guard = lock_go_binary_tests();
+        let fixture = create_auth_fixture(AuthKeyAlgorithm::Ed25519);
+        let tempdir = TempDir::new().unwrap();
+        let home_dir = tempdir.path().join("home");
+        let (cert_path, key_path) = write_c_server_certificate(tempdir.path());
+        let bind_port = reserve_udp_port();
+        let Some(mut server) = spawn_c_server(
+            &format!("127.0.0.1:{bind_port}"),
+            &home_dir,
+            &fixture.authorized_identities_path,
+            &cert_path,
+            &key_path,
+            &tempdir.path().join("c-server.log"),
+            &[],
+        )
+        .await
+        else {
+            skip_interop_with_reason(
+                "rust_client_exec_round_trips_against_the_c_server",
+                &c_unavailable_reason(),
+            );
+            return;
+        };
+
+        let mut config = Ssh3ClientConfig::new(
+            format!(
+                "https://127.0.0.1:{bind_port}/ssh3-term?user={}",
+                fixture.username
+            )
+            .parse()
+            .unwrap(),
+        );
+        config.trust = Ssh3TrustStrategy::Insecure;
+        config.username = Some(fixture.username.clone());
+        config.identity_file = Some(fixture.private_key_path.clone());
+
+        let session = tokio::time::timeout(
+            Duration::from_secs(40),
+            run_exec_capture(&config, "echo hello from rust to c"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(session.exit_status, 0);
+        assert_eq!(session.stdout, b"hello from rust to c\n".to_vec());
+        assert!(session.stderr.is_empty());
+        assert!(
+            session
+                .server_header
+                .as_deref()
+                .is_some_and(|value| value.starts_with("SSH ")),
+            "{session:?}"
+        );
+
+        let _ = server.kill().await;
+        let _ = server.wait().await;
+    }
+
+    /// The mixed-stack proxy jump: the C client dials the destination
+    /// through the Rust hop, its QUIC packets riding the UDP forwarding
+    /// channel of the hop connection. The destination is the C reference
+    /// server, so one run covers the C client against both stacks.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn c_client_exec_round_trips_through_a_rust_jump_hop() {
+        let _guard = lock_go_binary_tests();
+        let fixture = create_auth_fixture(AuthKeyAlgorithm::Ed25519);
+        let username = fixture.username.clone();
+        let private_key_path = fixture.private_key_path.clone();
+        let authorized_identities_path = fixture.authorized_identities_path.clone();
+
+        // the hop server of the test: the shared certificate bundle covers
+        // it, the client rides with `-insecure`
+        let (hop_server_config, _hop_certificate) =
+            self_signed_server_config(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+                .unwrap();
+        let hop_endpoint = quinn::Endpoint::server(
+            hop_server_config,
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+        )
+        .unwrap();
+        let hop_addr = hop_endpoint.local_addr().unwrap();
+        let hop_task = tokio::spawn(async move {
+            let incoming = tokio::time::timeout(Duration::from_secs(20), hop_endpoint.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let connection = tokio::time::timeout(Duration::from_secs(5), incoming)
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(30),
+                serve_connection(connection, Ssh3ServerConfig::default()),
+            )
+            .await;
+        });
+
+        let tempdir = TempDir::new().unwrap();
+        let home_dir = tempdir.path().join("home");
+        let (cert_path, key_path) = write_c_server_certificate(tempdir.path());
+        let destination_port = reserve_udp_port();
+        let Some(mut destination_server) = spawn_c_server(
+            &format!("127.0.0.1:{destination_port}"),
+            &home_dir,
+            &authorized_identities_path,
+            &cert_path,
+            &key_path,
+            &tempdir.path().join("c-server-destination.log"),
+            &[],
+        )
+        .await
+        else {
+            skip_interop_with_reason(
+                "c_client_exec_round_trips_through_a_rust_jump_hop",
+                &c_unavailable_reason(),
+            );
+            return;
+        };
+
+        let Some(output) = run_c_client(
+            &home_dir,
+            &private_key_path,
+            &["-J", &format!("127.0.0.1:{}", hop_addr.port())],
+            &format!("{username}@127.0.0.1:{destination_port}/ssh3-term"),
+            &["echo", "hello through the rust hop"],
+        )
+        .await
+        else {
+            skip_interop_with_reason(
+                "c_client_exec_round_trips_through_a_rust_jump_hop",
+                &c_unavailable_reason(),
+            );
+            return;
+        };
+
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+        assert_eq!(stdout, "hello through the rust hop\n");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("refused"), "{output:?}");
+
+        let _ = destination_server.kill().await;
+        let _ = destination_server.wait().await;
+        hop_task.abort();
+        let _ = hop_task.await;
+    }
+
+    /// The mixed-stack proxy jump, the other direction: the Rust client
+    /// dials the destination through the C hop, the way the reference
+    /// chains the jumps (`-J` of the product client, `-d 1352` of the hop
+    /// daemons carries the tunnel datagrams).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rust_client_exec_round_trips_through_a_c_jump_hop() {
+        let _guard = lock_go_binary_tests();
+        let fixture = create_auth_fixture(AuthKeyAlgorithm::Ed25519);
+        let authorized_identities_path = fixture.authorized_identities_path.clone();
+        let tempdir = TempDir::new().unwrap();
+        let home_dir = tempdir.path().join("home");
+        let (cert_path, key_path) = write_c_server_certificate(tempdir.path());
+        let hop_port = reserve_udp_port();
+        let Some(mut hop_server) = spawn_c_server(
+            &format!("127.0.0.1:{hop_port}"),
+            &home_dir,
+            &authorized_identities_path,
+            &cert_path,
+            &key_path,
+            &home_dir.join("c-server-hop.log"),
+            &["-d", "1352"],
+        )
+        .await
+        else {
+            skip_interop_with_reason(
+                "rust_client_exec_round_trips_through_a_c_jump_hop",
+                &c_unavailable_reason(),
+            );
+            return;
+        };
+
+        let destination_endpoint = quinn::Endpoint::server(
+            tunnel_destination_server_config(),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+        )
+        .unwrap();
+        let destination_addr = destination_endpoint.local_addr().unwrap();
+        let destination_authorized = fixture.authorized_identities_path.clone();
+        let destination_task = tokio::spawn(async move {
+            let incoming =
+                tokio::time::timeout(Duration::from_secs(30), destination_endpoint.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let connection = tokio::time::timeout(Duration::from_secs(5), incoming)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut config = Ssh3ServerConfig::default();
+            config.require_authentication = true;
+            config.authorized_identity_paths = vec![destination_authorized.clone()];
+            config.default_user = Some("does-not-exist".to_string());
+            let _ = serve_connection(connection, config).await;
+        });
+
+        let mut config = Ssh3ClientConfig::new(
+            format!(
+                "https://127.0.0.1:{}/ssh3-term?user={}",
+                destination_addr.port(),
+                fixture.username
+            )
+            .parse()
+            .unwrap(),
+        );
+        config.trust = Ssh3TrustStrategy::Insecure;
+        config.username = Some(fixture.username.clone());
+        config.identity_file = Some(fixture.private_key_path.clone());
+        config.proxy_jump = Some(format!("127.0.0.1:{hop_port}"));
+
+        let session = tokio::time::timeout(
+            Duration::from_secs(120),
+            run_exec_capture(&config, "echo hello through the c hop"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(session.exit_status, 0);
+        assert_eq!(session.stdout, b"hello through the c hop\n".to_vec());
+
+        let _ = hop_server.kill().await;
+        let _ = hop_server.wait().await;
+        destination_task.abort();
+        let _ = destination_task.await;
+    }
+
+    /// The capstone of the triple interop, the first chain: the Rust
+    /// client rides the Go hop to the C destination, so one exec round
+    /// trip crosses all three implementations.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rust_client_exec_round_trips_through_a_go_hop_to_a_c_target() {
+        let _guard = lock_go_binary_tests();
+        let fixture = create_auth_fixture(AuthKeyAlgorithm::Ed25519);
+        let tempdir = TempDir::new().unwrap();
+        let home_dir = tempdir.path().join("home");
+        fs::create_dir_all(home_dir.join(".ssh")).unwrap();
+        fs::write(
+            home_dir.join(".ssh").join("authorized_keys"),
+            fs::read(&fixture.authorized_identities_path).unwrap(),
+        )
+        .unwrap();
+        let hop_port = reserve_udp_port();
+        let Some(mut hop_server) = spawn_go_cli_server_with_args(
+            &format!("127.0.0.1:{hop_port}"),
+            &fixture.username,
+            &home_dir,
+            &tempdir.path().join("cert-hop.pem"),
+            &tempdir.path().join("key-hop.pem"),
+            &home_dir.join("go-server-hop.log"),
+            &["-initial-packet-size", "1248"],
+        )
+        .await
+        else {
+            skip_interop("rust_client_exec_round_trips_through_a_go_hop_to_a_c_target");
+            return;
+        };
+        let (cert_path, key_path) = write_c_server_certificate(tempdir.path());
+        let destination_port = reserve_udp_port();
+        let Some(mut destination_server) = spawn_c_server(
+            &format!("127.0.0.1:{destination_port}"),
+            &home_dir,
+            &fixture.authorized_identities_path,
+            &cert_path,
+            &key_path,
+            &tempdir.path().join("c-server-destination.log"),
+            &[],
+        )
+        .await
+        else {
+            skip_interop_with_reason(
+                "rust_client_exec_round_trips_through_a_go_hop_to_a_c_target",
+                &c_unavailable_reason(),
+            );
+            return;
+        };
+
+        let mut config = Ssh3ClientConfig::new(
+            format!(
+                "https://127.0.0.1:{destination_port}/ssh3-term?user={}",
+                fixture.username
+            )
+            .parse()
+            .unwrap(),
+        );
+        config.trust = Ssh3TrustStrategy::Insecure;
+        config.username = Some(fixture.username.clone());
+        config.identity_file = Some(fixture.private_key_path.clone());
+        config.proxy_jump = Some(format!("127.0.0.1:{hop_port}"));
+
+        let session = tokio::time::timeout(
+            Duration::from_secs(120),
+            run_exec_capture(&config, "echo hello through the go hop to the c target"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(session.exit_status, 0);
+        assert_eq!(
+            session.stdout,
+            b"hello through the go hop to the c target\n".to_vec()
+        );
+
+        let _ = hop_server.kill().await;
+        let _ = hop_server.wait().await;
+        let _ = destination_server.kill().await;
+        let _ = destination_server.wait().await;
+    }
+
+    /// The capstone of the triple interop, the second chain: the C client
+    /// rides the Go hop to the Rust destination, so one exec round trip
+    /// crosses all three implementations the other way.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn c_client_exec_round_trips_through_a_go_hop_to_a_rust_target() {
+        let _guard = lock_go_binary_tests();
+        let fixture = create_auth_fixture(AuthKeyAlgorithm::Ed25519);
+        let username = fixture.username.clone();
+        let private_key_path = fixture.private_key_path.clone();
+        let authorized_identities_path = fixture.authorized_identities_path.clone();
+        let tempdir = TempDir::new().unwrap();
+        let home_dir = tempdir.path().join("home");
+        fs::create_dir_all(home_dir.join(".ssh")).unwrap();
+        fs::write(
+            home_dir.join(".ssh").join("authorized_keys"),
+            fs::read(&fixture.authorized_identities_path).unwrap(),
+        )
+        .unwrap();
+        let hop_port = reserve_udp_port();
+        let Some(mut hop_server) = spawn_go_cli_server_with_args(
+            &format!("127.0.0.1:{hop_port}"),
+            &fixture.username,
+            &home_dir,
+            &tempdir.path().join("cert-hop.pem"),
+            &tempdir.path().join("key-hop.pem"),
+            &home_dir.join("go-server-hop.log"),
+            &["-initial-packet-size", "1248"],
+        )
+        .await
+        else {
+            skip_interop("c_client_exec_round_trips_through_a_go_hop_to_a_rust_target");
+            return;
+        };
+
+        let destination_endpoint = quinn::Endpoint::server(
+            tunnel_destination_server_config(),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+        )
+        .unwrap();
+        let destination_addr = destination_endpoint.local_addr().unwrap();
+        let destination_authorized = authorized_identities_path.clone();
+        let destination_task = tokio::spawn(async move {
+            let incoming =
+                tokio::time::timeout(Duration::from_secs(30), destination_endpoint.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let connection = tokio::time::timeout(Duration::from_secs(5), incoming)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut config = Ssh3ServerConfig::default();
+            config.require_authentication = true;
+            config.authorized_identity_paths = vec![destination_authorized.clone()];
+            config.default_user = Some("does-not-exist".to_string());
+            let _ = serve_connection(connection, config).await;
+        });
+
+        let Some(output) = run_c_client(
+            &home_dir,
+            &private_key_path,
+            &["-J", &format!("127.0.0.1:{hop_port}")],
+            &format!("{username}@127.0.0.1:{}/ssh3-term", destination_addr.port()),
+            &["echo", "hello through the go hop to the rust target"],
+        )
+        .await
+        else {
+            skip_interop_with_reason(
+                "c_client_exec_round_trips_through_a_go_hop_to_a_rust_target",
+                &c_unavailable_reason(),
+            );
+            return;
+        };
+
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+        assert_eq!(stdout, "hello through the go hop to the rust target\n");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("refused"), "{output:?}");
+
+        let _ = hop_server.kill().await;
+        let _ = hop_server.wait().await;
+        destination_task.abort();
+        let _ = destination_task.await;
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn real_go_client_exec_round_trips_with_oidc_against_the_rust_server() {
@@ -7166,6 +8161,623 @@ mod tests {
             server_task.abort();
             let _ = server_task.await;
         }
+    }
+
+    /// The Go CLI client asks the Rust server to bind the listener of a
+    /// reverse forward: the connection the server accepts on the bound
+    /// port is mirrored to the Go client and bridged to the local echo
+    /// target, and the round trip rides the bound port end to end.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_go_client_reverse_forward_round_trips_against_the_rust_server() {
+        let _guard = lock_go_binary_tests();
+        let fixture = create_auth_fixture(AuthKeyAlgorithm::Ed25519);
+        let username = fixture.username.clone();
+        let private_key_path = fixture.private_key_path.clone();
+        let authorized_identities_path = fixture.authorized_identities_path.clone();
+        let (server_config, _server_certificate) =
+            self_signed_server_config(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+                .unwrap();
+        let server_endpoint = quinn::Endpoint::server(
+            server_config,
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+        )
+        .unwrap();
+        let server_addr = server_endpoint.local_addr().unwrap();
+        let (echo_addr, echo_task) = spawn_portable_tcp_echo_server().await;
+
+        let server_task = tokio::spawn(async move {
+            let incoming = tokio::time::timeout(Duration::from_secs(20), server_endpoint.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let connection = tokio::time::timeout(Duration::from_secs(5), incoming)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut config = Ssh3ServerConfig::default();
+            config.require_authentication = true;
+            config.authorized_identity_paths = vec![authorized_identities_path.clone()];
+            config.default_user = Some("does-not-exist".to_string());
+            serve_connection(connection, config).await.unwrap();
+        });
+
+        let tempdir = TempDir::new().unwrap();
+        let bind_port = reserve_tcp_port();
+        let listener_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, bind_port));
+        let Some(mut forwarder) = spawn_go_cli_reverse_forwarder(
+            tempdir.path(),
+            &format!("{}@localhost:{}/ssh3-term", username, server_addr.port()),
+            &private_key_path,
+            &format!("127.0.0.1:{bind_port}:127.0.0.1:{}", echo_addr.port()),
+            listener_addr,
+            &tempdir.path().join("go-client-reverse.log"),
+        )
+        .await
+        else {
+            skip_interop("real_go_client_reverse_forward_round_trips_against_the_rust_server");
+            return;
+        };
+
+        // The listener the server bound is reachable and the connection is
+        // bridged to the local echo target by the Go client.
+        let mut stream = timeout(Duration::from_secs(20), TcpStream::connect(listener_addr))
+            .await
+            .unwrap()
+            .unwrap();
+        let payload = b"reverse forward real go to rust";
+        stream.write_all(payload).await.unwrap();
+        let mut buffer = vec![0u8; 64];
+        let read = timeout(Duration::from_secs(20), stream.read(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buffer[..read], payload);
+
+        let status = timeout(Duration::from_secs(20), forwarder.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        let logs =
+            fs::read_to_string(tempdir.path().join("go-client-reverse.log")).unwrap_or_default();
+        assert_eq!(status.code(), Some(0), "logs:\n{logs}");
+        assert!(!logs.contains("could not forward"), "{logs}");
+        assert!(!logs.contains("could not dial"), "{logs}");
+
+        echo_task.abort();
+        if server_task.is_finished() {
+            server_task.await.unwrap();
+        } else {
+            server_task.abort();
+            let _ = server_task.await;
+        }
+    }
+
+    /// The C reference client asks the Rust server to bind the listener of
+    /// a reverse TCP forward: the server mirrors every accepted connection
+    /// back into the forwarded-tcp channel and the C client bridges it to
+    /// the local echo target.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn c_client_reverse_tcp_forward_round_trips_against_the_rust_server() {
+        let _guard = lock_go_binary_tests();
+        let fixture = create_auth_fixture(AuthKeyAlgorithm::Ed25519);
+        let username = fixture.username.clone();
+        let private_key_path = fixture.private_key_path.clone();
+        let authorized_identities_path = fixture.authorized_identities_path.clone();
+        let (server_config, _server_certificate) =
+            self_signed_server_config(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+                .unwrap();
+        let server_endpoint = quinn::Endpoint::server(
+            server_config,
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+        )
+        .unwrap();
+        let server_addr = server_endpoint.local_addr().unwrap();
+        let (echo_addr, echo_task) = spawn_portable_tcp_echo_server().await;
+
+        let server_task = tokio::spawn(async move {
+            let incoming = tokio::time::timeout(Duration::from_secs(20), server_endpoint.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let connection = tokio::time::timeout(Duration::from_secs(5), incoming)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut config = Ssh3ServerConfig::default();
+            config.require_authentication = true;
+            config.authorized_identity_paths = vec![authorized_identities_path.clone()];
+            config.default_user = Some("does-not-exist".to_string());
+            serve_connection(connection, config).await.unwrap();
+        });
+
+        let tempdir = TempDir::new().unwrap();
+        let bind_port = reserve_tcp_port();
+        let listener_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, bind_port));
+        let Some(mut forwarder) = spawn_c_client_forwarder(
+            tempdir.path(),
+            &private_key_path,
+            &[
+                "-R",
+                &format!("127.0.0.1:{bind_port}:127.0.0.1:{}", echo_addr.port()),
+            ],
+            &format!("{username}@localhost:{}/ssh3-term", server_addr.port()),
+            &tempdir.path().join("c-client-reverse-tcp.log"),
+            CForwarderProbe::TcpConnect(listener_addr),
+        )
+        .await
+        else {
+            skip_interop_with_reason(
+                "c_client_reverse_tcp_forward_round_trips_against_the_rust_server",
+                &c_unavailable_reason(),
+            );
+            return;
+        };
+
+        // The listener the server bound is reachable and the connection is
+        // bridged to the local echo target by the C client.
+        let mut stream = timeout(Duration::from_secs(20), TcpStream::connect(listener_addr))
+            .await
+            .unwrap()
+            .unwrap();
+        let payload = b"reverse tcp forward c to rust";
+        stream.write_all(payload).await.unwrap();
+        let mut buffer = vec![0u8; 64];
+        let read = timeout(Duration::from_secs(20), stream.read(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buffer[..read], payload);
+
+        let _ = forwarder.kill().await;
+        let _ = forwarder.wait().await;
+        echo_task.abort();
+        if server_task.is_finished() {
+            server_task.await.unwrap();
+        } else {
+            server_task.abort();
+            let _ = server_task.await;
+        }
+    }
+
+    /// The Rust client asks the C reference server to bind the listener of
+    /// a reverse TCP forward: the ephemeral port comes back in the bind
+    /// reply, the mirror of the Go server leg of the same matrix.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rust_client_reverse_tcp_forward_round_trips_against_the_c_server() {
+        let _guard = lock_go_binary_tests();
+        let fixture = create_auth_fixture(AuthKeyAlgorithm::Ed25519);
+        let tempdir = TempDir::new().unwrap();
+        let home_dir = tempdir.path().join("home");
+        let (cert_path, key_path) = write_c_server_certificate(tempdir.path());
+        let bind_port = reserve_udp_port();
+        let Some(mut server) = spawn_c_server(
+            &format!("127.0.0.1:{bind_port}"),
+            &home_dir,
+            &fixture.authorized_identities_path,
+            &cert_path,
+            &key_path,
+            &tempdir.path().join("c-server.log"),
+            &[],
+        )
+        .await
+        else {
+            skip_interop_with_reason(
+                "rust_client_reverse_tcp_forward_round_trips_against_the_c_server",
+                &c_unavailable_reason(),
+            );
+            return;
+        };
+
+        let (echo_addr, echo_task) = spawn_portable_tcp_echo_server().await;
+
+        let mut config = Ssh3ClientConfig::new(
+            format!(
+                "https://127.0.0.1:{bind_port}/ssh3-term?user={}",
+                fixture.username
+            )
+            .parse()
+            .unwrap(),
+        );
+        config.trust = Ssh3TrustStrategy::Insecure;
+        config.username = Some(fixture.username.clone());
+        config.identity_file = Some(fixture.private_key_path.clone());
+        config.reverse_forwards = vec![
+            parse_reverse_forward_spec(&format!("127.0.0.1:0:127.0.0.1:{}", echo_addr.port()))
+                .unwrap(),
+        ];
+
+        let client = connect_client(&config).await.unwrap();
+        let handles = start_reverse_forwards(&client, &config).await.unwrap();
+        assert_eq!(handles.len(), 1);
+        let bound_port = handles[0].bound_port;
+        assert_ne!(bound_port, 0);
+
+        // The listener the C server bound is reachable and the connection
+        // is bridged to the local target by the Rust client.
+        let mut stream = timeout(
+            Duration::from_secs(20),
+            TcpStream::connect(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::LOCALHOST,
+                bound_port,
+            ))),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let payload = b"reverse forward against the c server";
+        stream.write_all(payload).await.unwrap();
+        let mut buffer = vec![0u8; 64];
+        let read = timeout(Duration::from_secs(20), stream.read(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buffer[..read], payload);
+
+        client.shutdown().await;
+        echo_task.abort();
+        let _ = server.kill().await;
+        let _ = server.wait().await;
+    }
+
+    /// The reverse UDP forward of the C client against the Rust server:
+    /// the `/udp` infix of the reference asks the server to bind a UDP
+    /// listener and mirror every datagram back into a forwarded-udp
+    /// channel; the C client bridges it to the local datagram target.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn c_client_reverse_udp_forward_round_trips_against_the_rust_server() {
+        let _guard = lock_go_binary_tests();
+        let fixture = create_auth_fixture(AuthKeyAlgorithm::Ed25519);
+        let username = fixture.username.clone();
+        let private_key_path = fixture.private_key_path.clone();
+        let authorized_identities_path = fixture.authorized_identities_path.clone();
+        let (server_config, _server_certificate) =
+            self_signed_server_config(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+                .unwrap();
+        let server_endpoint = quinn::Endpoint::server(
+            server_config,
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+        )
+        .unwrap();
+        let server_addr = server_endpoint.local_addr().unwrap();
+        let (echo_addr, echo_task) = spawn_udp_echo_server().await;
+
+        let server_task = tokio::spawn(async move {
+            let incoming = tokio::time::timeout(Duration::from_secs(20), server_endpoint.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let connection = tokio::time::timeout(Duration::from_secs(5), incoming)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut config = Ssh3ServerConfig::default();
+            config.require_authentication = true;
+            config.authorized_identity_paths = vec![authorized_identities_path.clone()];
+            config.default_user = Some("does-not-exist".to_string());
+            serve_connection(connection, config).await.unwrap();
+        });
+
+        let tempdir = TempDir::new().unwrap();
+        let bind_port = reserve_udp_port();
+        let listener_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, bind_port));
+        let Some(mut forwarder) = spawn_c_client_forwarder(
+            tempdir.path(),
+            &private_key_path,
+            &[
+                "-R",
+                &format!("127.0.0.1:{bind_port}/udp:127.0.0.1:{}", echo_addr.port()),
+            ],
+            &format!("{username}@localhost:{}/ssh3-term", server_addr.port()),
+            &tempdir.path().join("c-client-reverse-udp.log"),
+            CForwarderProbe::UdpBound(listener_addr),
+        )
+        .await
+        else {
+            skip_interop_with_reason(
+                "c_client_reverse_udp_forward_round_trips_against_the_rust_server",
+                &c_unavailable_reason(),
+            );
+            return;
+        };
+
+        // The first datagram of a peer opens the forwarded-udp channel of
+        // the bridge, so the round trip retries until the relay is up.
+        let socket =
+            TokioUdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .unwrap();
+        let payload = b"reverse udp forward c to rust";
+        let mut echoed = None;
+        for _ in 0..30 {
+            socket.send_to(payload, listener_addr).await.unwrap();
+            let mut buffer = vec![0u8; 256];
+            match timeout(Duration::from_millis(300), socket.recv_from(&mut buffer)).await {
+                Ok(Ok((read, _))) => {
+                    echoed = Some(buffer[..read].to_vec());
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        assert_eq!(echoed.as_deref(), Some(&payload[..]));
+
+        let _ = forwarder.kill().await;
+        let _ = forwarder.wait().await;
+        echo_task.abort();
+        if server_task.is_finished() {
+            server_task.await.unwrap();
+        } else {
+            server_task.abort();
+            let _ = server_task.await;
+        }
+    }
+
+    /// The reverse UDP forward of the Rust client against the C reference
+    /// server: the `/udp` spec rides the bind request, the ephemeral port
+    /// comes back in the reply and the datagrams mirror end to end.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rust_client_reverse_udp_forward_round_trips_against_the_c_server() {
+        let _guard = lock_go_binary_tests();
+        let fixture = create_auth_fixture(AuthKeyAlgorithm::Ed25519);
+        let tempdir = TempDir::new().unwrap();
+        let home_dir = tempdir.path().join("home");
+        let (cert_path, key_path) = write_c_server_certificate(tempdir.path());
+        let bind_port = reserve_udp_port();
+        let Some(mut server) = spawn_c_server(
+            &format!("127.0.0.1:{bind_port}"),
+            &home_dir,
+            &fixture.authorized_identities_path,
+            &cert_path,
+            &key_path,
+            &tempdir.path().join("c-server.log"),
+            &[],
+        )
+        .await
+        else {
+            skip_interop_with_reason(
+                "rust_client_reverse_udp_forward_round_trips_against_the_c_server",
+                &c_unavailable_reason(),
+            );
+            return;
+        };
+
+        let (echo_addr, echo_task) = spawn_udp_echo_server().await;
+
+        let mut config = Ssh3ClientConfig::new(
+            format!(
+                "https://127.0.0.1:{bind_port}/ssh3-term?user={}",
+                fixture.username
+            )
+            .parse()
+            .unwrap(),
+        );
+        config.trust = Ssh3TrustStrategy::Insecure;
+        config.username = Some(fixture.username.clone());
+        config.identity_file = Some(fixture.private_key_path.clone());
+        config.reverse_forwards = vec![
+            parse_reverse_forward_spec(&format!("127.0.0.1:0/udp:127.0.0.1:{}", echo_addr.port()))
+                .unwrap(),
+        ];
+
+        let client = connect_client(&config).await.unwrap();
+        let handles = start_reverse_forwards(&client, &config).await.unwrap();
+        assert_eq!(handles.len(), 1);
+        let bound_port = handles[0].bound_port;
+        assert_ne!(bound_port, 0);
+
+        // The first datagram opens the mirrored relay of the bridge, so
+        // the round trip retries until the relay is up.
+        let listener_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, bound_port));
+        let socket =
+            TokioUdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .unwrap();
+        let payload = b"reverse udp forward rust to c";
+        let mut echoed = None;
+        for _ in 0..30 {
+            socket.send_to(payload, listener_addr).await.unwrap();
+            let mut buffer = vec![0u8; 256];
+            match timeout(Duration::from_millis(300), socket.recv_from(&mut buffer)).await {
+                Ok(Ok((read, _))) => {
+                    echoed = Some(buffer[..read].to_vec());
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        assert_eq!(echoed.as_deref(), Some(&payload[..]));
+
+        client.shutdown().await;
+        echo_task.abort();
+        let _ = server.kill().await;
+        let _ = server.wait().await;
+    }
+
+    /// The local UDP forward of the C reference client against the Rust
+    /// server: the `udp://` shape of `-L` binds a local datagram listener
+    /// whose datagrams ride the direct-udp channel of the conversation to
+    /// the target the server dials.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn c_client_udp_forward_round_trips_against_the_rust_server() {
+        let _guard = lock_go_binary_tests();
+        let fixture = create_auth_fixture(AuthKeyAlgorithm::Ed25519);
+        let username = fixture.username.clone();
+        let private_key_path = fixture.private_key_path.clone();
+        let authorized_identities_path = fixture.authorized_identities_path.clone();
+        let (server_config, _server_certificate) =
+            self_signed_server_config(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+                .unwrap();
+        let server_endpoint = quinn::Endpoint::server(
+            server_config,
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+        )
+        .unwrap();
+        let server_addr = server_endpoint.local_addr().unwrap();
+        let (remote_addr, echo_task) = spawn_udp_echo_server().await;
+
+        let server_task = tokio::spawn(async move {
+            let incoming = tokio::time::timeout(Duration::from_secs(20), server_endpoint.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let connection = tokio::time::timeout(Duration::from_secs(5), incoming)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut config = Ssh3ServerConfig::default();
+            config.require_authentication = true;
+            config.authorized_identity_paths = vec![authorized_identities_path.clone()];
+            config.default_user = Some("does-not-exist".to_string());
+            serve_connection(connection, config).await.unwrap();
+        });
+
+        let tempdir = TempDir::new().unwrap();
+        let local_port = reserve_udp_port();
+        let local_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, local_port));
+        let Some(mut forwarder) = spawn_c_client_forwarder(
+            tempdir.path(),
+            &private_key_path,
+            &[
+                "-N",
+                "-L",
+                &format!(
+                    "udp://127.0.0.1:{local_port}/127.0.0.1/{}",
+                    remote_addr.port()
+                ),
+            ],
+            &format!("{username}@localhost:{}/ssh3-term", server_addr.port()),
+            &tempdir.path().join("c-client-udp-forward.log"),
+            CForwarderProbe::UdpBound(local_addr),
+        )
+        .await
+        else {
+            skip_interop_with_reason(
+                "c_client_udp_forward_round_trips_against_the_rust_server",
+                &c_unavailable_reason(),
+            );
+            return;
+        };
+
+        let socket =
+            TokioUdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .unwrap();
+        let payload = b"udp forward c to rust";
+        let mut echoed = None;
+        for _ in 0..30 {
+            socket.send_to(payload, local_addr).await.unwrap();
+            let mut buffer = vec![0u8; 256];
+            match timeout(Duration::from_millis(300), socket.recv_from(&mut buffer)).await {
+                Ok(Ok((read, source))) => {
+                    assert_eq!(source, local_addr);
+                    echoed = Some(buffer[..read].to_vec());
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        assert_eq!(echoed.as_deref(), Some(&payload[..]));
+
+        let _ = forwarder.kill().await;
+        let _ = forwarder.wait().await;
+        echo_task.abort();
+        if server_task.is_finished() {
+            server_task.await.unwrap();
+        } else {
+            server_task.abort();
+            let _ = server_task.await;
+        }
+    }
+
+    /// The local UDP forward of the Rust client against the C reference
+    /// server: the `udp://` shape of `-L` rides the conversation of the
+    /// Rust client and the server dials the datagram target.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rust_client_udp_forward_round_trips_against_the_c_server() {
+        let _guard = lock_go_binary_tests();
+        let fixture = create_auth_fixture(AuthKeyAlgorithm::Ed25519);
+        let tempdir = TempDir::new().unwrap();
+        let home_dir = tempdir.path().join("home");
+        let (cert_path, key_path) = write_c_server_certificate(tempdir.path());
+        let bind_port = reserve_udp_port();
+        let Some(mut server) = spawn_c_server(
+            &format!("127.0.0.1:{bind_port}"),
+            &home_dir,
+            &fixture.authorized_identities_path,
+            &cert_path,
+            &key_path,
+            &tempdir.path().join("c-server.log"),
+            &[],
+        )
+        .await
+        else {
+            skip_interop_with_reason(
+                "rust_client_udp_forward_round_trips_against_the_c_server",
+                &c_unavailable_reason(),
+            );
+            return;
+        };
+
+        let (remote_addr, echo_task) = spawn_udp_echo_server().await;
+
+        let forward_port = reserve_udp_port();
+        let mut config = Ssh3ClientConfig::new(
+            format!(
+                "https://127.0.0.1:{bind_port}/ssh3-term?user={}",
+                fixture.username
+            )
+            .parse()
+            .unwrap(),
+        );
+        config.trust = Ssh3TrustStrategy::Insecure;
+        config.username = Some(fixture.username.clone());
+        config.identity_file = Some(fixture.private_key_path.clone());
+        config.local_forwards = vec![Ssh3LocalForwardSpec {
+            bind_address: Some("127.0.0.1".to_string()),
+            bind_port: forward_port,
+            target_host: "127.0.0.1".to_string(),
+            target_port: remote_addr.port(),
+            protocol: Ssh3ForwardProtocol::Udp,
+        }];
+
+        // The session holds the forwards up: the datagrams ride the
+        // conversation of the session.
+        let session = tokio::spawn({
+            let config = config.clone();
+            async move { run_exec_capture(&config, "sleep 10").await }
+        });
+
+        let local_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, forward_port));
+        let socket =
+            TokioUdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .unwrap();
+        let payload = b"udp forward rust to c";
+        let mut echoed = None;
+        for _ in 0..30 {
+            socket.send_to(payload, local_addr).await.unwrap();
+            let mut buffer = vec![0u8; 256];
+            match timeout(Duration::from_millis(300), socket.recv_from(&mut buffer)).await {
+                Ok(Ok((read, _))) => {
+                    echoed = Some(buffer[..read].to_vec());
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        assert_eq!(echoed.as_deref(), Some(&payload[..]));
+
+        session.abort();
+        echo_task.abort();
+        let _ = server.kill().await;
+        let _ = server.wait().await;
     }
 
     #[cfg(unix)]

@@ -40,9 +40,10 @@ jobs:
         with:
           toolchain: 1.98.1
       - name: Run the test suite
-        # No Go checkout here: the interop scenarios resolve their peers
-        # through SSH3_GO_REPO, and they skip with a `skipping:` line instead
-        # of failing when the Go repository is not available.
+        # No Go or C checkout here: the interop scenarios resolve their peers
+        # through SSH3_GO_REPO and SSH3_C_REPO, and they skip with a
+        # `skipping:` line instead of failing when the peers are not
+        # available.
         run: cargo test --workspace --locked
 
   cross-build:
@@ -159,6 +160,44 @@ jobs:
           repository: nagual2/ssh3-go
           ref: v0.1.40
           path: ssh3-go
+      # The C reference repository rides the same pinning discipline: the
+      # matrix is verified against a release tag of the C implementation
+      # (v0.5.22), not against `main`.
+      - name: Check out the C reference repository
+        uses: actions/checkout@v7
+        with:
+          repository: nagual2/ssh3-c
+          ref: v0.5.22
+          path: ssh3-c
+      # The QUIC TLS API of the C reference needs OpenSSL 3.5+, which the
+      # runners do not ship. The provisioning is the one of the CI of the C
+      # repository: the release tarball is built once into `~/opt/openssl-3.5`
+      # (the location its CMakeLists.txt probes on its own) and cached.
+      - name: Cache OpenSSL 3.5.9
+        id: openssl
+        uses: actions/cache@v4
+        with:
+          path: ~/opt/openssl-3.5
+          key: openssl-3.5.9-linux-x86_64
+      - name: Build OpenSSL 3.5.9
+        if: steps.openssl.outputs.cache-hit != 'true'
+        run: |
+          curl -fSL --retry 2 -o /tmp/openssl.tar.gz \
+            https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz
+          tar -C /tmp -xzf /tmp/openssl.tar.gz
+          cd /tmp/openssl-3.5.9
+          ./Configure --prefix="$HOME/opt/openssl-3.5" --openssldir="$HOME/opt/openssl-3.5/ssl"
+          make -j"$(nproc)"
+          make install_sw
+      - name: Build the C reference binaries
+        # The build warms the out-of-tree directory under `target/` that the
+        # harness reuses (its own cmake invocation is an incremental no-op
+        # there). The step is blocking: a reference that does not build must
+        # turn the job red instead of letting the C scenarios report a
+        # `skipping:` line.
+        run: |
+          cmake -S ssh3-c -B target/ssh3-c-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build target/ssh3-c-build --target ssh3 ssh3-server --parallel
       - name: Install the Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -171,6 +210,7 @@ jobs:
       - name: Run the interop matrix
         env:
           SSH3_GO_REPO: ${{ github.workspace }}/ssh3-go
+          SSH3_C_REPO: ${{ github.workspace }}/ssh3-c
         run: cargo test -p ssh3-client --locked
 
   audit:

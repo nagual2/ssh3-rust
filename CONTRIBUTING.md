@@ -54,17 +54,33 @@ cargo test --workspace          # the whole suite
 cargo test -p ssh3-client       # adds the cross-implementation matrix
 ```
 
-The suite contains 91 tests. The cross-implementation (interop) scenarios build
-**real Go binaries** from the [nagual2/ssh3-go](https://github.com/nagual2/ssh3-go)
-repository and need:
+The suite contains 540 tests. The cross-implementation (interop) scenarios
+build **real peers** from the reference implementations and need:
 
 - a **Go toolchain** (1.26+ for the current releases of the Go repository),
 - a **checkout of the Go repository** — the `SSH3_GO_REPO` environment variable
   points at that checkout, and the harness builds the Go peers from it. Pin the
   checkout to a **release tag** of the Go implementation: the matrix is verified
-  against a concrete Go release (`v0.1.37` in the CI), not against `main`
+  against a concrete Go release (`v0.1.40` in the CI), not against `main`
   (see `M0.C.2` in [`ROADMAP.md`](ROADMAP.md)),
+- a **checkout of the C repository** — the `SSH3_C_REPO` environment variable
+  points at the [nagual2/ssh3-c](https://github.com/nagual2/ssh3-c) checkout,
+  and the harness builds the C peers from it out of tree with `cmake` (release
+  tag `v0.5.22` in the CI). The C build needs `cmake`, a C compiler and
+  **OpenSSL 3.5 or newer**: the QUIC TLS API of the C reference lives there.
+  The `CMakeLists.txt` of the C repository probes `~/opt/openssl-3.5` on its
+  own — the place the CI of this repository and the CI of the C repository
+  install it,
 - a Unix-like host (the scenarios are `#[cfg(unix)]`).
+
+The matrix drives the three implementations against each other. The Rust
+client and the Rust server meet the Go and the C peers in both directions
+(exec, UDP forwarding, reverse forwarding); the Go and the C clients drive the
+Rust server as well (the Go client also through the SFTP, agent and signal
+scenarios); the proxy jump chains ride the Go and the C hops, including the
+two triple chains where a Go hop carries a Rust or a C client to the server of
+the other stack. The reverse forwarding scenarios run in the TCP and the UDP
+shape; the local UDP forward of the C client rides the `udp://` shape of `-L`.
 
 The `vendor/h3` shim speaks the final HTTP/3 (RFC 9114) and interoperates
 with the current `quic-go` line (v0.49.0 and later, v0.63.0 in the CI
@@ -73,14 +89,15 @@ the SSH3 datagrams travel over the QUIC datagram API, and a peer that
 announces the HTTP/3 datagram support opens a second reader on the same
 connection-wide datagram queue and steals them.
 
-When the checkout or the toolchain is missing, every interop scenario is
-**skipped** — each one prints a `skipping:` line to the test log — and the rest
-of the suite still runs. A scenario never passes without having exercised the
-wire: it either ran against the Go peers or it reported the skip.
+When a checkout or a toolchain is missing, every interop scenario that needs
+it is **skipped** — each one prints a `skipping:` line to the test log — and
+the rest of the suite still runs. A scenario never passes without having
+exercised the wire: it either ran against the reference peers or it reported
+the skip.
 
 When a change touches the wire format, the authentication flow, the channel
 lifecycle, PTY handling or forwarding, the interop matrix is the mandatory
-regression gate: run it in both directions (Rust → Go and Go → Rust).
+regression gate: run it in every direction the change can affect.
 
 ## Do not touch
 
@@ -164,9 +181,9 @@ The pipeline lives in `.github/workflows/ci.yml` and has seven jobs:
 | Job | What it does |
 |---|---|
 | `build` | `cargo build --workspace --locked`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` |
-| `test` | `cargo test --workspace --locked` without the Go checkout: the interop scenarios skip instead of failing |
+| `test` | `cargo test --workspace --locked` without the reference checkouts: the interop scenarios skip instead of failing |
 | `cross-build` | `cargo check --workspace --locked` on `windows-latest` and `macos-latest`. **Known gap:** the workspace does not compile on Windows yet (`AgentForwardingSlot::socket_path()` is `#[cfg(unix)]` but is called unconditionally in `ssh3-server/src/session.rs`), so the job is `continue-on-error` for now. |
-| `interop` | checks out the Go reference repository at the pinned tag `v0.1.37`, installs the Go toolchain and runs the matrix with `SSH3_GO_REPO` |
+| `interop` | checks out the reference repositories at their pinned tags (Go `v0.1.40`, C `v0.5.22`), installs the Go toolchain, provisions OpenSSL 3.5.9 (cached), builds the C binaries and runs the matrix with `SSH3_GO_REPO` and `SSH3_C_REPO`. The C build is blocking: a reference that does not build turns the job red instead of letting its scenarios skip |
 | `audit` | `cargo audit`; tolerant of a network outage (`continue-on-error`) |
 | `deny` | **blocking** dependency policy gate: `cargo deny check` with the configuration in `deny.toml` (advisories, bans, licenses, sources) |
 | `shim` | **blocking** check that `vendor/h3` still matches the pristine crates.io release plus `patches/h3-0.0.8.patch` |
@@ -178,7 +195,7 @@ The following rules apply:
 
 - **A new dependency requires a CI update in the same change.** The CI job
   must build the workspace with `--locked`, run the test suite and — for
-  dependency changes — run the interop job with the Go repository checkout.
+  dependency changes — run the interop job with the reference checkouts.
 - **A change to the wire format requires the interop job**, not only the unit
   tests.
 - **Dependency updates must include the advisory scan** (`cargo-audit`) and
@@ -188,12 +205,13 @@ The following rules apply:
   reintroduced silently and must not grow without a new decision.
 - **Only crates.io is allowed as a source.** `deny.toml` denies unknown
   registries and git dependencies.
-- **The interop job stays on a release tag of the Go repository** (`v0.1.37`).
-  The Go side has moved `quic-go` from v0.40.1 to v0.63.0, and the `h3` 0.0.8
-  shim of this workspace speaks the final HTTP/3 (RFC 9114), which is the
-  dialect of the current `quic-go` line. The checkout must not float to
-  `main`: the matrix is verified against a concrete release, and a moving
-  reference turns a regression of this workspace into a moving target.
+- **The interop job stays on release tags of the reference repositories**
+  (Go `v0.1.40`, C `v0.5.22`). The Go side has moved `quic-go` from v0.40.1
+  to v0.63.0, and the `h3` 0.0.8 shim of this workspace speaks the final
+  HTTP/3 (RFC 9114), which is the dialect of the current `quic-go` line.
+  The checkouts must not float to `main`: the matrix is verified against
+  concrete releases, and a moving reference turns a regression of this
+  workspace into a moving target.
 
 ## Releasing
 
