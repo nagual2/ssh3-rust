@@ -3624,15 +3624,40 @@ mod tests {
         Some(child)
     }
 
+    /// Refuses a target named `localhost` for the C reference client.
+    ///
+    /// The client dials the first answer of the resolver and nothing else
+    /// (the literal forms skip the resolver), and a host that answers `::1`
+    /// first for `localhost` (the Ubuntu runners) sends it to a server that
+    /// listens on the IPv4 loopback only: the client hangs for good. The
+    /// scenarios name the address the server listens on.
+    #[cfg(unix)]
+    fn check_c_client_target(target: &str) {
+        assert!(
+            !target.contains("@localhost:"),
+            "the C client target must be an address literal: {target}"
+        );
+    }
+
+    /// Asserts the success of a C client run; the report carries the
+    /// standard error of the run (it rides a log file, see `run_c_client`).
+    #[cfg(unix)]
+    fn assert_c_client_success(output: &std::process::Output, log_path: &Path) {
+        let logs = fs::read_to_string(log_path).unwrap_or_default();
+        assert_eq!(output.status.code(), Some(0), "{output:?}\nlogs:\n{logs}");
+    }
+
     /// Runs the C reference client against a target.
     ///
     /// The `arguments` carry the forward and jump specifications the
-    /// scenario needs; the `command` words ride after the target operand.
-    /// The run rides `-n`: the client would otherwise arm the standard
-    /// input in its event loop, and a `/dev/null` stdin is not pollable
-    /// (epoll refuses a character device), which fails the console init of
-    /// the session phase. The output of the whole run is collected for the
-    /// assertions of the scenarios.
+    /// scenario needs; the `command` words ride after the target operand;
+    /// the standard error of the run lands in `log_path`. The run rides
+    /// `-n`: the client would otherwise arm the standard input in its event
+    /// loop, and a `/dev/null` stdin is not pollable (epoll refuses a
+    /// character device), which fails the console init of the session
+    /// phase. The output of the whole run is collected for the assertions
+    /// of the scenarios; a run that does not finish in time is a report
+    /// with that log, not an opaque timeout.
     #[cfg(unix)]
     async fn run_c_client(
         home_dir: &Path,
@@ -3640,31 +3665,44 @@ mod tests {
         arguments: &[&str],
         target: &str,
         command: &[&str],
+        log_path: &Path,
     ) -> Option<std::process::Output> {
+        check_c_client_target(target);
         let binaries = c_binaries()?;
         fs::create_dir_all(home_dir).unwrap();
-        Some(
-            timeout(
-                Duration::from_secs(30),
-                TokioCommand::new(&binaries.client)
-                    .arg("-insecure")
-                    .arg("-n")
-                    .arg("-i")
-                    .arg(private_key_path)
-                    .args(arguments)
-                    .arg(target)
-                    .args(command)
-                    .env("HOME", home_dir)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .kill_on_drop(true)
-                    .output(),
-            )
-            .await
-            .unwrap()
-            .unwrap(),
+        let stderr_log = fs::File::create(log_path).unwrap();
+        match timeout(
+            Duration::from_secs(30),
+            TokioCommand::new(&binaries.client)
+                .arg("-insecure")
+                .arg("-n")
+                .arg("-i")
+                .arg(private_key_path)
+                .args(arguments)
+                .arg(target)
+                .args(command)
+                .env("HOME", home_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::from(stderr_log))
+                .kill_on_drop(true)
+                .output(),
         )
+        .await
+        {
+            Ok(Ok(output)) => Some(output),
+            Ok(Err(err)) => {
+                let logs = fs::read_to_string(log_path).unwrap_or_default();
+                panic!("the C client run against {target} failed: {err}\nlogs:\n{logs}")
+            }
+            Err(_) => {
+                let logs = fs::read_to_string(log_path).unwrap_or_default();
+                panic!(
+                    "the C client did not finish within 30 s against {target} \
+                     (arguments {arguments:?})\nlogs:\n{logs}"
+                );
+            }
+        }
     }
 
     /// The readiness probe of a spawned C client forwarder.
@@ -3696,6 +3734,7 @@ mod tests {
         log_path: &Path,
         probe: CForwarderProbe,
     ) -> Option<tokio::process::Child> {
+        check_c_client_target(target);
         let binaries = c_binaries()?;
         fs::create_dir_all(home_dir).unwrap();
         let stderr_log = fs::File::create(log_path).unwrap();
@@ -6812,12 +6851,17 @@ mod tests {
         });
 
         let tempdir = TempDir::new().unwrap();
+        let client_log = tempdir.path().join("c-client.log");
         let Some(output) = run_c_client(
             tempdir.path(),
             &private_key_path,
             &[],
-            &format!("{}@localhost:{}/ssh3-term", username, server_addr.port()),
+            // The in-process server listens on the IPv4 loopback: the
+            // literal is its address, a name would ride the resolver of the
+            // client (`check_c_client_target`).
+            &format!("{}@127.0.0.1:{}/ssh3-term", username, server_addr.port()),
             &["echo", "hello from c to rust"],
+            &client_log,
         )
         .await
         else {
@@ -6828,12 +6872,15 @@ mod tests {
             return;
         };
 
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_c_client_success(&output, &client_log);
         let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
         assert_eq!(stdout, "hello from c to rust\n");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!stderr.contains("refused"), "{output:?}");
-        assert!(!stderr.contains("the connection is gone"), "{output:?}");
+        let stderr = fs::read_to_string(&client_log).unwrap_or_default();
+        assert!(!stderr.contains("refused"), "{output:?}\nlogs:\n{stderr}");
+        assert!(
+            !stderr.contains("the connection is gone"),
+            "{output:?}\nlogs:\n{stderr}"
+        );
 
         if server_task.is_finished() {
             server_task.await.unwrap();
@@ -6973,12 +7020,14 @@ mod tests {
             return;
         };
 
+        let client_log = tempdir.path().join("c-client-jump.log");
         let Some(output) = run_c_client(
             &home_dir,
             &private_key_path,
             &["-J", &format!("127.0.0.1:{}", hop_addr.port())],
             &format!("{username}@127.0.0.1:{destination_port}/ssh3-term"),
             &["echo", "hello through the rust hop"],
+            &client_log,
         )
         .await
         else {
@@ -6989,11 +7038,11 @@ mod tests {
             return;
         };
 
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_c_client_success(&output, &client_log);
         let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
         assert_eq!(stdout, "hello through the rust hop\n");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!stderr.contains("refused"), "{output:?}");
+        let stderr = fs::read_to_string(&client_log).unwrap_or_default();
+        assert!(!stderr.contains("refused"), "{output:?}\nlogs:\n{stderr}");
 
         let _ = destination_server.kill().await;
         let _ = destination_server.wait().await;
@@ -7231,12 +7280,14 @@ mod tests {
             let _ = serve_connection(connection, config).await;
         });
 
+        let client_log = tempdir.path().join("c-client-jump.log");
         let Some(output) = run_c_client(
             &home_dir,
             &private_key_path,
             &["-J", &format!("127.0.0.1:{hop_port}")],
             &format!("{username}@127.0.0.1:{}/ssh3-term", destination_addr.port()),
             &["echo", "hello through the go hop to the rust target"],
+            &client_log,
         )
         .await
         else {
@@ -7247,11 +7298,11 @@ mod tests {
             return;
         };
 
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_c_client_success(&output, &client_log);
         let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
         assert_eq!(stdout, "hello through the go hop to the rust target\n");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!stderr.contains("refused"), "{output:?}");
+        let stderr = fs::read_to_string(&client_log).unwrap_or_default();
+        assert!(!stderr.contains("refused"), "{output:?}\nlogs:\n{stderr}");
 
         let _ = hop_server.kill().await;
         let _ = hop_server.wait().await;
@@ -8302,7 +8353,7 @@ mod tests {
                 "-R",
                 &format!("127.0.0.1:{bind_port}:127.0.0.1:{}", echo_addr.port()),
             ],
-            &format!("{username}@localhost:{}/ssh3-term", server_addr.port()),
+            &format!("{username}@127.0.0.1:{}/ssh3-term", server_addr.port()),
             &tempdir.path().join("c-client-reverse-tcp.log"),
             CForwarderProbe::TcpConnect(listener_addr),
         )
@@ -8471,7 +8522,7 @@ mod tests {
                 "-R",
                 &format!("127.0.0.1:{bind_port}/udp:127.0.0.1:{}", echo_addr.port()),
             ],
-            &format!("{username}@localhost:{}/ssh3-term", server_addr.port()),
+            &format!("{username}@127.0.0.1:{}/ssh3-term", server_addr.port()),
             &tempdir.path().join("c-client-reverse-udp.log"),
             CForwarderProbe::UdpBound(listener_addr),
         )
@@ -8651,7 +8702,7 @@ mod tests {
                     remote_addr.port()
                 ),
             ],
-            &format!("{username}@localhost:{}/ssh3-term", server_addr.port()),
+            &format!("{username}@127.0.0.1:{}/ssh3-term", server_addr.port()),
             &tempdir.path().join("c-client-udp-forward.log"),
             CForwarderProbe::UdpBound(local_addr),
         )
