@@ -253,7 +253,7 @@ Upstream-Crate tauschen — siehe [`CONTRIBUTING.md`](CONTRIBUTING.md).
 ## Tests
 
 ```bash
-cargo test --workspace          # gesamte Suite: 89 Tests
+cargo test --workspace          # gesamte Suite: 540 Tests
 cargo test -p ssh3-client       # zusätzlich die Cross-Implementierungs-Matrix
 ```
 
@@ -262,36 +262,46 @@ Abhängigkeiten zwischengespeichert sind.
 
 ### Cross-Implementierungs- (Interop-) Matrix
 
-22 Szenarien fahren **echte Go-Binaries**, gebaut aus dem Repository
-[nagual2/ssh3-go](https://github.com/nagual2/ssh3-go), gegen die
-Rust-Implementierung — in beide Richtungen:
+Die Szenarien fahren **echte Peers**, gebaut aus den Referenz-Repositories —
+die Go-Binaries aus [nagual2/ssh3-go](https://github.com/nagual2/ssh3-go)
+und die C-Binaries aus [nagual2/ssh3-c](https://github.com/nagual2/ssh3-c)
+— gegen die Rust-Implementierung:
 
-| Szenario | Rust → Go | Go → Rust |
-| --- | --- | --- |
-| exec (entfernter Befehl) | ja | ja |
-| Public-Key-Authentifizierung (ed25519, P-256, RSA, Aushandlung zusätzlicher Algorithmen) | ja | ja |
-| Passwort-Authentifizierung | ja | ja |
-| OIDC-Authentifizierung (Token und interaktive Anmeldung) | ja | ja |
-| Shell mit PTY | ja | ja |
-| Fenstergrößenänderung (SIGWINCH) | — | ja |
-| Signalweiterleitung | — | ja |
-| Direkte TCP-Weiterleitung | ja | ja |
-| Direkte UDP-Weiterleitung (Datagramme) | ja | ja |
-| SSH-Agent-Authentifizierung und Agent-Weiterleitung | ja | ja |
+| Szenario | Rust → Go | Go → Rust | Rust → C | C → Rust |
+| --- | --- | --- | --- | --- |
+| exec (entfernter Befehl) | ja | ja | ja | ja |
+| Public-Key-Authentifizierung (ed25519, P-256, RSA, Aushandlung zusätzlicher Algorithmen) | ja | ja | ed25519 | ed25519 |
+| Passwort-Authentifizierung | ja | ja | — | — |
+| OIDC-Authentifizierung (Token und interaktive Anmeldung) | ja | ja | — | — |
+| Shell mit PTY | ja | ja | — | — |
+| Fenstergrößenänderung (SIGWINCH) | — | ja | — | — |
+| Signalweiterleitung | — | ja | — | — |
+| Direkte TCP-Weiterleitung | ja | ja | — | — |
+| Direkte UDP-Weiterleitung (Datagramme) | ja | ja | ja | ja |
+| Reverse-Weiterleitung (TCP) | ja | ja | ja | ja |
+| Reverse-Weiterleitung (`/udp`) | — | — | ja | ja |
+| Dynamische (SOCKS5-)Weiterleitung | ja | — | — | — |
+| SSH-Agent-Authentifizierung und Agent-Weiterleitung | ja | ja | — | — |
+| SFTP (der interaktive Client und die Übertragungswege) | ja | ja | — | — |
+| Proxy Jump (der Server des Peers als Hop) | ja (ein und zwei Hops) | — | ja | ja |
+| Dreifach-Kette (ein Go-Hop trägt den Client zum Server des anderen Stacks) | — | — | zu einem C-Ziel | über den Go-Hop |
 
 > [!WARNING]
-> Die Interop-Tests benötigen einen **Checkout des Go-Repositories** und eine
-> **Go-Toolchain**. Die Umgebungsvariable `SSH3_GO_REPO` zeigt auf diesen
-> Checkout: die Testumgebung baut daraus die Go-Gegenstücke und führt die
-> Szenarien dagegen aus. Ohne sie (oder ohne Go-Toolchain) wird jedes
-> Interop-Szenario **übersprungen** — im Testlog erscheint eine Zeile
-> `skipping:` — statt fehlschlagen. Pin den Checkout auf ein Release-Tag der
-> Go-Implementierung: die Interop-Matrix wird gegen ein konkretes Go-Release
-> geprüft, nicht gegen `main` (siehe `M0.C.2` in [`ROADMAP.md`](ROADMAP.md)).
-> Die CI prüft die Matrix gegen das Release `v0.1.37` (mit `quic-go`
-> v0.63.0). Der `h3`-0.0.8-Shim spricht das finale HTTP/3 (RFC 9114) und ist
-> mit diesem Release interoperabel.
-> Die Szenarien werden nur auf Unix-ähnlichen Hosts kompiliert.
+> Die Interop-Tests benötigen **Checkouts der Referenz-Repositories** — das
+> Go-Repository und eine **Go-Toolchain**, das C-Repository und eine
+> **C-Werkzeugkette mit `cmake` und OpenSSL 3.5 oder neuer**. Die
+> Umgebungsvariablen `SSH3_GO_REPO` und `SSH3_C_REPO` zeigen auf diese
+> Checkouts: die Testumgebung baut daraus die Go- und die C-Gegenstücke und
+> führt die Szenarien dagegen aus. Ohne einen Peer (oder ohne seine
+> Werkzeugkette) wird jedes Interop-Szenario, das ihn braucht,
+> **übersprungen** — im Testlog erscheint eine Zeile `skipping:` — statt
+> fehlschlagen. Pin die Checkouts auf Release-Tags der Implementierungen: die
+> Interop-Matrix wird gegen konkrete Releases geprüft, nicht gegen `main`
+> (siehe `M0.C.2` in [`ROADMAP.md`](ROADMAP.md)). Die CI prüft die Matrix
+> gegen die Releases `v0.1.40` (Go, mit `quic-go` v0.63.0) und `v0.5.22` (C).
+> Der `h3`-0.0.8-Shim spricht das finale HTTP/3 (RFC 9114) und ist mit dem
+> Go-Release interoperabel. Die Szenarien werden nur auf Unix-ähnlichen Hosts
+> kompiliert.
 
 ## Kompatibilität mit der Go-Implementierung
 

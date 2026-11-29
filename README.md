@@ -253,7 +253,7 @@ the upstream crate — see [`CONTRIBUTING.md`](CONTRIBUTING.md).
 ## Tests
 
 ```bash
-cargo test --workspace          # the whole suite: 89 tests
+cargo test --workspace          # the whole suite: 540 tests
 cargo test -p ssh3-client       # adds the cross-implementation matrix
 ```
 
@@ -262,35 +262,44 @@ network once the dependencies are cached.
 
 ### Cross-implementation (interop) matrix
 
-22 scenarios drive **real Go binaries** built from the
-[nagual2/ssh3-go](https://github.com/nagual2/ssh3-go) repository against the
-Rust implementation, in both directions:
+The scenarios drive **real peers** built from the reference repositories —
+the Go binaries from [nagual2/ssh3-go](https://github.com/nagual2/ssh3-go)
+and the C binaries from [nagual2/ssh3-c](https://github.com/nagual2/ssh3-c)
+— against the Rust implementation:
 
-| Scenario | Rust → Go | Go → Rust |
-| --- | --- | --- |
-| exec (remote command) | yes | yes |
-| Public-key auth (ed25519, P-256, RSA, extra-algorithm negotiation) | yes | yes |
-| Password auth | yes | yes |
-| OIDC auth (token and interactive login) | yes | yes |
-| PTY shell | yes | yes |
-| Window resize (SIGWINCH) | — | yes |
-| Signal forwarding | — | yes |
-| Direct TCP forwarding | yes | yes |
-| Direct UDP (datagram) forwarding | yes | yes |
-| SSH agent auth and agent forwarding | yes | yes |
+| Scenario | Rust → Go | Go → Rust | Rust → C | C → Rust |
+| --- | --- | --- | --- | --- |
+| exec (remote command) | yes | yes | yes | yes |
+| Public-key auth (ed25519, P-256, RSA, extra-algorithm negotiation) | yes | yes | ed25519 | ed25519 |
+| Password auth | yes | yes | — | — |
+| OIDC auth (token and interactive login) | yes | yes | — | — |
+| PTY shell | yes | yes | — | — |
+| Window resize (SIGWINCH) | — | yes | — | — |
+| Signal forwarding | — | yes | — | — |
+| Direct TCP forwarding | yes | yes | — | — |
+| Direct UDP (datagram) forwarding | yes | yes | yes | yes |
+| Reverse forwarding (TCP) | yes | yes | yes | yes |
+| Reverse forwarding (`/udp`) | — | — | yes | yes |
+| Dynamic (SOCKS5) forwarding | yes | — | — | — |
+| SSH agent auth and agent forwarding | yes | yes | — | — |
+| SFTP (the interactive client and the transfer paths) | yes | yes | — | — |
+| Proxy jump (the server of the peer as the hop) | yes (one and two hops) | — | yes | yes |
+| Triple chain (a Go hop carries the client to the server of the other stack) | — | — | to a C target | via the Go hop |
 
 > [!WARNING]
-> The interop tests need a **checkout of the Go repository** and a **Go
-> toolchain**. Point the `SSH3_GO_REPO` environment variable at that checkout;
-> the harness builds the Go peers from it and runs the scenarios against them.
-> Without it (or without a Go toolchain) every interop scenario is **skipped**
-> with a `skipping:` line in the test log instead of failing. Pin the checkout
-> to a release tag of the Go implementation: the interop matrix is verified
-> against a specific Go release, not against `main` (see `M0.C.2` in
-> [`ROADMAP.md`](ROADMAP.md)). The CI runs the matrix against the release
-> `v0.1.37`, which carries `quic-go` v0.63.0. The `h3` 0.0.8 shim speaks the
-> final HTTP/3 (RFC 9114) and interoperates with that release; the
-> scenarios are compiled only on Unix-like hosts.
+> The interop tests need **checkouts of the reference repositories** — the
+> Go repository and a **Go toolchain**, the C repository and a **C toolchain
+> with `cmake` and OpenSSL 3.5 or newer**. Point the `SSH3_GO_REPO` and
+> `SSH3_C_REPO` environment variables at those checkouts; the harness builds
+> the Go and the C peers from them and runs the scenarios against them.
+> Without a peer (or without its toolchain) every interop scenario that needs
+> it is **skipped** with a `skipping:` line in the test log instead of failing.
+> Pin the checkouts to release tags of the implementations: the interop
+> matrix is verified against concrete releases, not against `main` (see
+> `M0.C.2` in [`ROADMAP.md`](ROADMAP.md)). The CI runs the matrix against the
+> releases `v0.1.40` (Go, with `quic-go` v0.63.0) and `v0.5.22` (C). The `h3`
+> 0.0.8 shim speaks the final HTTP/3 (RFC 9114) and interoperates with the Go
+> release; the scenarios are compiled only on Unix-like hosts.
 
 ## Compatibility with the Go implementation
 
