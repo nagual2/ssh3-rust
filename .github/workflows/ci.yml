@@ -231,13 +231,15 @@ jobs:
       - name: Install cargo-audit
         uses: taiki-e/install-action@cargo-audit
       - name: Scan the dependency tree
-        # The two accepted risks are ignored here as well, so that the audit
+        # The accepted risks are ignored here as well, so that the audit
         # output matches the allow list of `deny.toml`:
         #   RUSTSEC-2023-0071 - rsa / Marvin attack, no upstream fix exists.
         #   RUSTSEC-2025-0134 - rustls-pemfile is unmaintained, informational.
-        # Both are documented in SECURITY.md.
+        #   RUSTSEC-2026-0620 - curve25519-dalek AVX-512 backend, stable
+        #                       builds are the advisory's own workaround.
+        # All are documented in SECURITY.md.
         continue-on-error: true
-        run: cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2025-0134
+        run: cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2025-0134 --ignore RUSTSEC-2026-0620
 
   deny:
     name: deny
