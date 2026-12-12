@@ -124,10 +124,28 @@ pub fn effective_log_path(configured: Option<&Path>, under_systemd: bool) -> Opt
 /// The file is opened in the append mode with the permissions of the
 /// reference (`0644`); the failure surfaces to the caller, which ends the
 /// run the way the reference does (`cmd/ssh3-server.go:1247-1250`).
+///
+/// A symlinked log path is refused outright (the A-2 finding of the audit
+/// of 2026-12-12): the file lives at a fixed path the operator names, and a
+/// local attacker who can plant a symlink there would ride the daemon's
+/// append handle to the target. The reference follows symlinks; the refusal
+/// is a deliberate hardening that rides the same posture as every other
+/// log-open failure — the server stops instead of writing somewhere it was
+/// not pointed at.
 pub fn init(level: LogLevel, path: Option<&Path>) -> std::io::Result<()> {
     let _ = SINK.set(match path {
         None => Sink::Stderr,
         Some(path) => {
+            #[cfg(unix)]
+            if std::fs::symlink_metadata(path)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("the log file {} is a symlink, refusing", path.display()),
+                ));
+            }
             let mut options = OpenOptions::new();
             options.create(true).append(true);
             #[cfg(unix)]
@@ -368,6 +386,28 @@ mod tests {
         assert_eq!(rfc3339_utc(951_868_800), "2000-03-01T00:00:00Z");
         // A contemporary stamp, cross-checked against `date -u`.
         assert_eq!(rfc3339_utc(1_762_145_600), "2025-11-03T04:53:20Z");
+    }
+
+    /// A symlinked log path is refused: the daemon must not ride its own
+    /// append handle onto a target a local attacker planted (the A-2 finding
+    /// of the audit of 2026-12-12). The refusal fires before the sink is
+    /// set, so the state of the process stays untouched.
+    #[cfg(unix)]
+    #[test]
+    fn the_symlinked_log_file_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("elsewhere.log");
+        std::fs::write(&target, b"seed").unwrap();
+        let path = directory.path().join("ssh3.log");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let error = init(LogLevel::Info, Some(&path)).unwrap_err();
+        assert!(
+            error.to_string().contains("symlink"),
+            "the refusal names the symlink: {error}"
+        );
+        // The seed data of the target stayed untouched.
+        assert_eq!(std::fs::read(&target).unwrap(), b"seed");
     }
 
     /// The log destination of the reference: the standard error under
