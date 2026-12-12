@@ -7112,7 +7112,7 @@ mod tests {
         let tempdir = TempDir::new().unwrap();
         let Some(output) = run_go_cli_client(
             tempdir.path(),
-            &format!("{}@localhost:{}/ssh3-term", username, server_addr.port()),
+            &format!("{}@127.0.0.1:{}/ssh3-term", username, server_addr.port()),
             &private_key_path,
             &["echo", "hello from real go cli"],
         )
@@ -7682,7 +7682,7 @@ mod tests {
 
         let Some(output) = run_go_cli_client_with_oidc(
             tempdir.path(),
-            &format!("{}@localhost:{}/ssh3-term", username, server_addr.port()),
+            &format!("{}@127.0.0.1:{}/ssh3-term", username, server_addr.port()),
             &issuer_url,
             &oidc_config_path,
             &["echo", "hello from real go oidc"],
@@ -7750,7 +7750,7 @@ mod tests {
         let tempdir = TempDir::new().unwrap();
         let Some(output) = run_go_cli_client_with_password(
             tempdir.path(),
-            &format!("{}@localhost:{}/ssh3-term", username, server_addr.port()),
+            &format!("{}@127.0.0.1:{}/ssh3-term", username, server_addr.port()),
             &password,
             &["echo", "hello from real go password"],
         )
@@ -7908,7 +7908,7 @@ mod tests {
         let tempdir = TempDir::new().unwrap();
         let Some(output) = run_go_cli_shell(
             tempdir.path(),
-            &format!("{}@localhost:{}/ssh3-term", username, server_addr.port()),
+            &format!("{}@127.0.0.1:{}/ssh3-term", username, server_addr.port()),
             &private_key_path,
             "printf '__SSH3_PTY_GO_CLIENT_OK__:%s\\n' \"$TERM\"\nexit\n",
         )
@@ -7978,7 +7978,7 @@ mod tests {
         let tempdir = TempDir::new().unwrap();
         let Some(session) = spawn_go_cli_shell_with_pty(
             tempdir.path(),
-            &format!("{}@localhost:{}/ssh3-term", username, server_addr.port()),
+            &format!("{}@127.0.0.1:{}/ssh3-term", username, server_addr.port()),
             &private_key_path,
             TerminalSize {
                 char_width: 80,
@@ -8058,7 +8058,7 @@ mod tests {
         let tempdir = TempDir::new().unwrap();
         let Some(session) = spawn_go_cli_shell_with_pty(
             tempdir.path(),
-            &format!("{}@localhost:{}/ssh3-term", username, server_addr.port()),
+            &format!("{}@127.0.0.1:{}/ssh3-term", username, server_addr.port()),
             &private_key_path,
             TerminalSize {
                 char_width: 80,
@@ -8202,7 +8202,7 @@ mod tests {
         let log_path = tempdir.path().join("go-client-forward.log");
         let Some(mut forwarder) = spawn_go_cli_tcp_forwarder(
             tempdir.path(),
-            &format!("{}@localhost:{}/ssh3-term", username, server_addr.port()),
+            &format!("{}@127.0.0.1:{}/ssh3-term", username, server_addr.port()),
             &private_key_path,
             local_port,
             remote_addr,
@@ -8492,7 +8492,7 @@ mod tests {
         let log_path = tempdir.path().join("go-client-forward.log");
         let Some(mut forwarder) = spawn_go_cli_udp_forwarder(
             tempdir.path(),
-            &format!("{}@localhost:{}/ssh3-term", username, server_addr.port()),
+            &format!("{}@127.0.0.1:{}/ssh3-term", username, server_addr.port()),
             &private_key_path,
             local_port,
             remote_addr,
@@ -8583,7 +8583,7 @@ mod tests {
         let listener_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, bind_port));
         let Some(mut forwarder) = spawn_go_cli_reverse_forwarder(
             tempdir.path(),
-            &format!("{}@localhost:{}/ssh3-term", username, server_addr.port()),
+            &format!("{}@127.0.0.1:{}/ssh3-term", username, server_addr.port()),
             &private_key_path,
             &format!("127.0.0.1:{bind_port}:127.0.0.1:{}", echo_addr.port()),
             listener_addr,
@@ -9326,7 +9326,7 @@ mod tests {
 
         let Some(output) = run_go_cli_sftp_session(
             tempdir.path(),
-            &format!("{}@localhost:{}/ssh3-term", username, server_addr.port()),
+            &format!("{}@127.0.0.1:{}/ssh3-term", username, server_addr.port()),
             &private_key_path,
             &script,
         )
@@ -9901,7 +9901,7 @@ mod tests {
         let tempdir = TempDir::new().unwrap();
         let Some(output) = run_go_cli_client_with_forwarded_agent(
             tempdir.path(),
-            &format!("{}@localhost:{}/ssh3-term", username, server_addr.port()),
+            &format!("{}@127.0.0.1:{}/ssh3-term", username, server_addr.port()),
             &private_key_path,
             agent.socket_path.as_path(),
             &[probe.path.to_string_lossy().as_ref()],

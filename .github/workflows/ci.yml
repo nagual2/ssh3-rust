@@ -147,10 +147,13 @@ jobs:
       # scenarios run against the reference instead of skipping with a
       # `skipping:` line.
       #
-      # The former known gap (the *Go* client scenarios against the Rust
-      # server stalled on the exit status: the server did not close the
-      # channel, the client never saw the EOF it waits for) closed with the
-      # UD4 server fix - the `real_go_client_*` scenarios are green since.
+      # The client scenarios name the test server by its IPv4 literal: a
+      # host that answers ::1 first for `localhost` sent the older clients
+      # to a server they could not reach (the C client takes the first
+      # resolver answer only), and the walk of the Go v0.1.42 client burns
+      # its whole setup budget on the unreachable family before the turn of
+      # the reachable one comes. The walk fix belongs to the Go reference;
+      # the literal bypass rides here and in the C scenarios.
       - name: Check out the Go reference repository
         uses: actions/checkout@v7
         with:
