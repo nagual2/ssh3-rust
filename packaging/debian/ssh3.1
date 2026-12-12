@@ -66,6 +66,14 @@ policy
 .Pq and the StrictHostKeyChecking -o keyword ,
 .Cm ask
 by default, governs the pin/ask/refuse decision afterwards.
+A changed certificate whose chain verifies against a trusted certificate
+authority and whose SAN covers the target replaces the pin outright, the
+rotation case of the verification canon (CERT-VERIFICATION-CANON.md 2.4):
+the client accepts it under every policy
+.Pq Cm yes , Cm ask , Cm accept-new
+and does not show the fingerprint of the replacement, so auditing a
+certificate change means reading the pinned certificate out of the
+known_hosts file.
 .Pp
 The transfer mode
 .Pq Fl -transfer
