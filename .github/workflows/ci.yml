@@ -141,33 +141,30 @@ jobs:
       # Rust side does not announce the HTTP/3 datagram support anymore
       # (`ssh3-h3`, `configure_client_builder` and `configure_server_builder`).
       #
-      # The checkout is now on the latest release of the Go fork, v0.1.40
-      # (quic-go v0.63.0). The reverse forwarding (v0.1.23) and the dynamic
-      # forwarding (v0.1.24) exist from there on, so their scenarios run
-      # against the reference instead of skipping with a `skipping:` line.
+      # The checkout is on the latest release of the Go fork (v0.1.42 now;
+      # quic-go v0.63.0 since v0.1.40). The reverse forwarding (v0.1.23) and
+      # the dynamic forwarding (v0.1.24) exist from there on, so their
+      # scenarios run against the reference instead of skipping with a
+      # `skipping:` line.
       #
-      # Known gap: the scenarios that drive the *Go* client against the Rust
-      # server (`real_go_client_*`) fail with the new reference. The Go
-      # client keeps reading the session channel until the server closes it
-      # (the exit status does not end the byte stream), and the Rust server
-      # does not close the channel after the exit status: it waits for the
-      # half close of the client and never sends the EOF the client waits
-      # for. The gap belongs to the server side (`ssh3-server`), not to the
-      # HTTP/3 layer, and it is tracked there.
+      # The former known gap (the *Go* client scenarios against the Rust
+      # server stalled on the exit status: the server did not close the
+      # channel, the client never saw the EOF it waits for) closed with the
+      # UD4 server fix - the `real_go_client_*` scenarios are green since.
       - name: Check out the Go reference repository
         uses: actions/checkout@v7
         with:
           repository: nagual2/ssh3-go
-          ref: v0.1.40
+          ref: v0.1.42
           path: ssh3-go
       # The C reference repository rides the same pinning discipline: the
       # matrix is verified against a release tag of the C implementation
-      # (v0.5.22), not against `main`.
+      # (v0.5.25 now), not against `main`.
       - name: Check out the C reference repository
         uses: actions/checkout@v7
         with:
           repository: nagual2/ssh3-c
-          ref: v0.5.22
+          ref: v0.5.25
           path: ssh3-c
       # The QUIC TLS API of the C reference needs OpenSSL 3.5+, which the
       # runners do not ship. The provisioning is the one of the CI of the C

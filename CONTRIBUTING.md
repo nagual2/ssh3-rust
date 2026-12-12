@@ -61,12 +61,12 @@ build **real peers** from the reference implementations and need:
 - a **checkout of the Go repository** — the `SSH3_GO_REPO` environment variable
   points at that checkout, and the harness builds the Go peers from it. Pin the
   checkout to a **release tag** of the Go implementation: the matrix is verified
-  against a concrete Go release (`v0.1.40` in the CI), not against `main`
+  against a concrete Go release (`v0.1.42` in the CI), not against `main`
   (see `M0.C.2` in [`ROADMAP.md`](ROADMAP.md)),
 - a **checkout of the C repository** — the `SSH3_C_REPO` environment variable
   points at the [nagual2/ssh3-c](https://github.com/nagual2/ssh3-c) checkout,
   and the harness builds the C peers from it out of tree with `cmake` (release
-  tag `v0.5.22` in the CI). The C build needs `cmake`, a C compiler and
+  tag `v0.5.25` in the CI). The C build needs `cmake`, a C compiler and
   **OpenSSL 3.5 or newer**: the QUIC TLS API of the C reference lives there.
   The `CMakeLists.txt` of the C repository probes `~/opt/openssl-3.5` on its
   own — the place the CI of this repository and the CI of the C repository
@@ -183,7 +183,7 @@ The pipeline lives in `.github/workflows/ci.yml` and has seven jobs:
 | `build` | `cargo build --workspace --locked`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` |
 | `test` | `cargo test --workspace --locked` without the reference checkouts: the interop scenarios skip instead of failing |
 | `cross-build` | `cargo check --workspace --locked` on `windows-latest` and `macos-latest`. **Known gap:** the workspace does not compile on Windows yet (`AgentForwardingSlot::socket_path()` is `#[cfg(unix)]` but is called unconditionally in `ssh3-server/src/session.rs`), so the job is `continue-on-error` for now. |
-| `interop` | checks out the reference repositories at their pinned tags (Go `v0.1.40`, C `v0.5.22`), installs the Go toolchain, provisions OpenSSL 3.5.9 (cached), builds the C binaries and runs the matrix with `SSH3_GO_REPO` and `SSH3_C_REPO`. The C build is blocking: a reference that does not build turns the job red instead of letting its scenarios skip |
+| `interop` | checks out the reference repositories at their pinned tags (Go `v0.1.42`, C `v0.5.25`), installs the Go toolchain, provisions OpenSSL 3.5.9 (cached), builds the C binaries and runs the matrix with `SSH3_GO_REPO` and `SSH3_C_REPO`. The C build is blocking: a reference that does not build turns the job red instead of letting its scenarios skip |
 | `audit` | `cargo audit`; tolerant of a network outage (`continue-on-error`) |
 | `deny` | **blocking** dependency policy gate: `cargo deny check` with the configuration in `deny.toml` (advisories, bans, licenses, sources) |
 | `shim` | **blocking** check that `vendor/h3` still matches the pristine crates.io release plus `patches/h3-0.0.8.patch` |

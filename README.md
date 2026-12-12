@@ -297,7 +297,7 @@ and the C binaries from [nagual2/ssh3-c](https://github.com/nagual2/ssh3-c)
 > Pin the checkouts to release tags of the implementations: the interop
 > matrix is verified against concrete releases, not against `main` (see
 > `M0.C.2` in [`ROADMAP.md`](ROADMAP.md)). The CI runs the matrix against the
-> releases `v0.1.40` (Go, with `quic-go` v0.63.0) and `v0.5.22` (C). The `h3`
+> releases `v0.1.42` (Go, with `quic-go` v0.63.0) and `v0.5.25` (C). The `h3`
 > 0.0.8 shim speaks the final HTTP/3 (RFC 9114) and interoperates with the Go
 > release; the scenarios are compiled only on Unix-like hosts.
 
