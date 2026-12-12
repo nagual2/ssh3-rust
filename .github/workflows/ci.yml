@@ -213,9 +213,14 @@ jobs:
         # shrank: the step captures the test log and turns any skip into a
         # red build (the U2 finding of the audit of 2026-12-12).
         run: |
-          cargo test -p ssh3-client --locked > test-interop.log
+          status=0
+          cargo test -p ssh3-client --locked > test-interop.log || status=$?
           cat test-interop.log
-          ! grep -q "skipping:" test-interop.log
+          if grep -q "skipping:" test-interop.log; then
+            echo "the interop matrix silently shrank: a skipping line in a provisioned run"
+            exit 1
+          fi
+          exit $status
 
   audit:
     name: audit
