@@ -88,6 +88,7 @@ struct HostKeyStateInner {
     known_hosts: KnownHosts,
     refusal: Option<String>,
     to_pin: Option<PinRequest>,
+    sshfp_records: Vec<crate::sshfp::SshfpRecord>,
 }
 
 impl HostKeyState {
@@ -100,6 +101,7 @@ impl HostKeyState {
                 known_hosts,
                 refusal: None,
                 to_pin: None,
+                sshfp_records: Vec::new(),
             }),
         }
     }
@@ -117,6 +119,25 @@ impl HostKeyState {
     /// The certificate the handshake accepted and that must be pinned.
     pub(crate) fn take_to_pin(&self) -> Option<PinRequest> {
         self.lock().to_pin.take()
+    }
+
+    /// Stashes the SSHFP records of the host the client fetched before the
+    /// handshake: the rotation verdict of a self-signed certificate reads
+    /// them inside the sync TLS verifier (NG-5 of PARITY-NG, canon 2.4).
+    pub(crate) fn set_sshfp_records(&self, records: Vec<crate::sshfp::SshfpRecord>) {
+        self.lock().sshfp_records = records;
+    }
+
+    /// Whether the SSHFP zone vouches the presented certificate: at least
+    /// one published record digests to the very DER bytes of the leaf. A
+    /// zone without records vouches nothing; a zone with records and no
+    /// match vetoes in the decision layer.
+    pub(crate) fn sshfp_vouches_certificate(&self, end_entity: &CertificateDer<'_>) -> bool {
+        let records = self.lock().sshfp_records.clone();
+        records.iter().any(|record| {
+            crate::sshfp::digest(record.digest_type, end_entity.as_ref())
+                .is_some_and(|want| want == record.fingerprint)
+        })
     }
 
     /// Records the certificate the handshake accepted.
@@ -223,6 +244,7 @@ impl ServerCertVerifier for KnownHostsVerifier {
                 pinned_fingerprints: &pinned,
                 chain_trusted,
                 self_signed: is_self_signed(end_entity),
+                sshfp_vouched: self.state.sshfp_vouches_certificate(end_entity),
                 interactive: self.interactive,
             },
         );
@@ -661,6 +683,113 @@ mod tests {
         assert!(
             verdict.is_err(),
             "a self-signed rotation is refused: {verdict:?}"
+        );
+        assert!(state.take_to_pin().is_none());
+    }
+
+    /// A self-signed rotation re-pins when the SSHFP zone vouches it: the
+    /// published record digests to the very bytes of the rotated leaf — the
+    /// out-of-band signal the canon rides for a certificate without a CA
+    /// chain (CERT-VERIFICATION-CANON.md 2.4, the R13 wave of the
+    /// reference). The old pins drop, the stolen old certificate never
+    /// matches again.
+    #[tokio::test]
+    async fn a_self_signed_rotation_repins_when_the_sshfp_zone_vouches() {
+        let (_authority, pinned_leaf, _second_leaf) = certificate_authority_and_leaves("localhost");
+        let rotated_key = rcgen::KeyPair::generate().expect("a key pair can be generated");
+        let rotated_params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .expect("the parameters are valid");
+        let rotated = rotated_params
+            .self_signed(&rotated_key)
+            .expect("the rotated certificate can be signed");
+        let rotated = CertificateDer::from(rotated.der().to_vec());
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("known_hosts");
+        let host = "127.0.0.1:4433/ssh3-term";
+        append_known_host(&path, host, &pinned_leaf).unwrap();
+
+        let (known_hosts, _) = KnownHosts::load(&path).unwrap();
+        let state = Arc::new(HostKeyState::new(
+            host.to_string(),
+            path.clone(),
+            known_hosts,
+        ));
+        // The zone vouches the rotated certificate: the record carries the
+        // SHA-256 digest of the very DER bytes. The algorithm field is the
+        // one the vouch does not read — the digest decides.
+        let fingerprint = crate::sshfp::digest(crate::sshfp::DIGEST_SHA256, rotated.as_ref())
+            .expect("the SHA-256 digest of the leaf is computable");
+        state.set_sshfp_records(vec![crate::sshfp::SshfpRecord {
+            algorithm: 0,
+            digest_type: crate::sshfp::DIGEST_SHA256,
+            fingerprint,
+        }]);
+        let verifier =
+            verifier_with_authorities(&[], Ssh3StrictHostKeyChecking::Yes, state.clone());
+
+        let verdict = verifier.verify_server_cert(
+            &rotated,
+            &[],
+            &ServerName::try_from("localhost").unwrap(),
+            &[],
+            UnixTime::now(),
+        );
+        assert!(
+            verdict.is_ok(),
+            "a vouched self-signed rotation re-pins: {verdict:?}"
+        );
+        let pin = state.take_to_pin().expect("the rotated certificate pins");
+        assert!(pin.replaces, "the rotation replaces the old pins");
+        assert_eq!(pin.certificate.as_ref(), rotated.as_ref());
+    }
+
+    /// A zone whose records do not match the rotated leaf vouches nothing:
+    /// the published fingerprints speak against the change, the refusal
+    /// stands.
+    #[tokio::test]
+    async fn a_self_signed_rotation_with_a_mismatching_zone_stays_a_refusal() {
+        let (_authority, pinned_leaf, _second_leaf) = certificate_authority_and_leaves("localhost");
+        let rotated_key = rcgen::KeyPair::generate().expect("a key pair can be generated");
+        let rotated_params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .expect("the parameters are valid");
+        let rotated = rotated_params
+            .self_signed(&rotated_key)
+            .expect("the rotated certificate can be signed");
+        let rotated = CertificateDer::from(rotated.der().to_vec());
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("known_hosts");
+        let host = "127.0.0.1:4433/ssh3-term";
+        append_known_host(&path, host, &pinned_leaf).unwrap();
+
+        let (known_hosts, _) = KnownHosts::load(&path).unwrap();
+        let state = Arc::new(HostKeyState::new(
+            host.to_string(),
+            path.clone(),
+            known_hosts,
+        ));
+        // The zone speaks for the pinned certificate, not for the rotation.
+        let fingerprint = crate::sshfp::digest(crate::sshfp::DIGEST_SHA256, pinned_leaf.as_ref())
+            .expect("the SHA-256 digest of the leaf is computable");
+        state.set_sshfp_records(vec![crate::sshfp::SshfpRecord {
+            algorithm: 0,
+            digest_type: crate::sshfp::DIGEST_SHA256,
+            fingerprint,
+        }]);
+        let verifier =
+            verifier_with_authorities(&[], Ssh3StrictHostKeyChecking::Yes, state.clone());
+
+        let verdict = verifier.verify_server_cert(
+            &rotated,
+            &[],
+            &ServerName::try_from("localhost").unwrap(),
+            &[],
+            UnixTime::now(),
+        );
+        assert!(
+            verdict.is_err(),
+            "an unvouched rotation is refused: {verdict:?}"
         );
         assert!(state.take_to_pin().is_none());
     }

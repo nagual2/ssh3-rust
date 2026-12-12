@@ -2207,6 +2207,37 @@ async fn connect_direct_with_browser_opener(
             .map_err(|error| Ssh3ClientError::Io(io::Error::other(error)))?;
     }
     let (quinn_config, host_key_state) = client_quinn_config(config, tunneled_packet_size)?;
+    // The SSHFP records of the host ride the state before the handshake:
+    // the rotation verdict of a self-signed certificate reads them inside
+    // the sync TLS verifier (NG-5 of PARITY-NG, canon 2.4). The fetch
+    // follows the `VerifyHostKeyDNS` policy — a client that did not opt in
+    // never vouches.
+    if let Ssh3TrustStrategy::KnownHosts(_) = config.trust
+        && config
+            .verify_host_key_dns
+            .as_ref()
+            .is_some_and(|setting| setting.mode != sshfp::VerifyHostKeyDnsMode::No)
+        && let Some(canonical) = crate::known_hosts::canonical_host_key(&config.target_url)
+    {
+        let servers: Vec<SocketAddr> = sshfp::system_dns_servers()
+            .iter()
+            .filter_map(|server| normalize_dns_server(server))
+            .collect();
+        if !servers.is_empty()
+            && let Ok(name) = sshfp::query_name(&canonical)
+        {
+            match sshfp::lookup_sshfp(&servers, &name, Duration::from_secs(5)).await {
+                Ok(records) => {
+                    if let Some(state) = host_key_state.as_ref() {
+                        state.set_sshfp_records(records);
+                    }
+                }
+                Err(err) => {
+                    crate::diag_debug!("ssh3: the SSHFP prefetch of {canonical} failed: {err}");
+                }
+            }
+        }
+    }
 
     let server_name = config
         .server_name

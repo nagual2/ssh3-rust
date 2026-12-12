@@ -198,6 +198,9 @@ pub struct HostKeyContext<'a> {
     pub chain_trusted: bool,
     /// Whether the presented certificate is self-signed.
     pub self_signed: bool,
+    /// Whether the SSHFP zone of the host vouches the presented
+    /// certificate (a published record digests to the very leaf bytes).
+    pub sshfp_vouched: bool,
     /// Whether the user can be asked about an unknown certificate.
     pub interactive: bool,
 }
@@ -254,6 +257,15 @@ fn decide_changed_certificate(
     // is — the way the reference re-pins under yes, ask and accept-new
     // alike (CERT-VERIFICATION-CANON.md 2.4).
     if context.chain_trusted && !context.self_signed {
+        return HostKeyDecision::accept_replacement();
+    }
+
+    // The SSHFP zone vouches the presented certificate: at least one
+    // published record digests to the very bytes of the rotated leaf — the
+    // out-of-band signal of the canon (CERT-VERIFICATION-CANON.md 2.4, the
+    // R13 wave of the reference). A self-signed rotation re-pins on it; a
+    // zone without records stays silent and the refusal below stands.
+    if context.sshfp_vouched {
         return HostKeyDecision::accept_replacement();
     }
 
@@ -344,6 +356,7 @@ mod tests {
             pinned_fingerprints: pinned,
             chain_trusted,
             self_signed,
+            sshfp_vouched: false,
             interactive: true,
         }
     }
