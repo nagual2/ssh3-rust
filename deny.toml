@@ -196,18 +196,9 @@ skip = [
     { crate = "getrandom@0.2.17", reason = "Transitive dependency of rand 0.8." },
     { crate = "getrandom@0.3.4", reason = "Transitive dependency of an older rand 0.9 consumer." },
     { crate = "cpufeatures@0.2.17", reason = "Older cpufeatures release still required by a transitive dependency." },
+    { crate = "syn@2.0.117", reason = "Older syn 2 line still required by asn1-rs-derive (x509-parser, the SSHFP path of the client); syn 3 rides async-trait." },
     { crate = "r-efi@5.3.0", reason = "r-efi 6.x is used by the newer UEFI stack, 5.x is still required by an older transitive dependency." },
     { crate = "windows-sys@0.52.0", reason = "Older windows-sys release required by a transitive dependency; the newer releases are also in the graph." },
-    { crate = "windows-sys@0.60.2", reason = "Older windows-sys release required by a transitive dependency; the newer releases are also in the graph." },
-    { crate = "windows-targets@0.52.6", reason = "Older windows-targets release required by windows-sys 0.52." },
-    { crate = "windows_aarch64_gnullvm@0.52.6", reason = "Older Windows import library release required by windows-sys 0.52." },
-    { crate = "windows_aarch64_msvc@0.52.6", reason = "Older Windows import library release required by windows-sys 0.52." },
-    { crate = "windows_i686_gnu@0.52.6", reason = "Older Windows import library release required by windows-sys 0.52." },
-    { crate = "windows_i686_gnullvm@0.52.6", reason = "Older Windows import library release required by windows-sys 0.52." },
-    { crate = "windows_i686_msvc@0.52.6", reason = "Older Windows import library release required by windows-sys 0.52." },
-    { crate = "windows_x86_64_gnu@0.52.6", reason = "Older Windows import library release required by windows-sys 0.52." },
-    { crate = "windows_x86_64_gnullvm@0.52.6", reason = "Older Windows import library release required by windows-sys 0.52." },
-    { crate = "windows_x86_64_msvc@0.52.6", reason = "Older Windows import library release required by windows-sys 0.52." },
 ]
 
 # ---------------------------------------------------------------------------
