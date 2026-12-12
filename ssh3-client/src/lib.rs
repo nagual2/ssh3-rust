@@ -5726,13 +5726,24 @@ mod tests {
         "go_agent_probe_binary",
     ];
 
+    /// The C peer accessors that the interop scenarios depend on, under the
+    /// same skip contract as the Go peers (the U1 finding of the audit of
+    /// 2026-12-12: the guard covered the Go side only).
+    #[cfg(unix)]
+    const C_PEER_ACCESSORS: &[&str] = &[
+        "c_binaries",
+        "spawn_c_server",
+        "run_c_client",
+        "spawn_c_client_forwarder",
+    ];
+
     /// Guards the interop skip protocol.
     ///
-    /// A scenario that needs the Go peers must not report success when they
-    /// are unavailable: it has to take the skip path, which prints a
-    /// `skipping:` line. This test checks that every site that consumes a Go
-    /// peer is paired with such a skip, so a scenario that forgets it is
-    /// caught here instead of silently passing.
+    /// A scenario that needs the Go or the C peers must not report success
+    /// when they are unavailable: it has to take the skip path, which prints
+    /// a `skipping:` line. This test checks that every site that consumes a
+    /// peer of either family is paired with such a skip, so a scenario that
+    /// forgets it is caught here instead of silently passing.
     #[cfg(unix)]
     #[test]
     fn interop_scenarios_report_their_skip() {
@@ -5748,35 +5759,46 @@ mod tests {
 
         let mut peer_sites = 0usize;
         let mut skip_sites = 0usize;
-        for accessor in GO_PEER_ACCESSORS {
-            for (index, _) in scenarios.match_indices(&format!("= {accessor}(")) {
-                peer_sites += 1;
-                // The skip of the enclosing `let ... else` block follows the
-                // call within a few lines.
-                let block = &scenarios[index..(index + 600).min(scenarios.len())];
+        for accessors in [GO_PEER_ACCESSORS, C_PEER_ACCESSORS] {
+            for accessor in accessors {
+                for (index, _) in scenarios.match_indices(&format!("= {accessor}(")) {
+                    peer_sites += 1;
+                    // The skip of the enclosing `let ... else` block follows
+                    // the call within a few lines; both skip helpers count
+                    // (`skip_interop` names the reason table, the C scenarios
+                    // ride `skip_interop_with_reason` directly).
+                    let block = &scenarios[index..(index + 600).min(scenarios.len())];
+                    assert!(
+                        block.contains("skip_interop"),
+                        "the peer `{accessor}` is consumed without a skip path",
+                    );
+                }
+            }
+        }
+        // The version-gated scenarios (a reference that predates a feature)
+        // skip before they reach any peer accessor, so the total count may
+        // exceed the peer sites: the hard per-site pairing above carries the
+        // guarantee, the totals here stay a sanity floor.
+        for needle in ["skip_interop(", "skip_interop_with_reason("] {
+            for (index, _) in scenarios.match_indices(needle) {
+                // The declaration of a helper itself is not a call site.
+                if scenarios[..index].ends_with("fn ") {
+                    continue;
+                }
+                // The scenario name follows the call, possibly on the next
+                // line.
+                let rest = &scenarios[index + needle.len()..];
                 assert!(
-                    block.contains("skip_interop("),
-                    "the Go peer `{accessor}` is consumed without a skip path",
+                    rest.trim_start().starts_with('"'),
+                    "a skip announcement must name its scenario",
                 );
+                skip_sites += 1;
             }
         }
-        for (index, _) in scenarios.match_indices("skip_interop(") {
-            // The declaration of the helper itself is not a call site.
-            if scenarios[..index].ends_with("fn ") {
-                continue;
-            }
-            // The scenario name follows the call, possibly on the next line.
-            let rest = &scenarios[index + "skip_interop(".len()..];
-            assert!(
-                rest.trim_start().starts_with('"'),
-                "a skip announcement must name its scenario",
-            );
-            skip_sites += 1;
-        }
-        assert!(peer_sites > 0, "no interop scenario consumes the Go peers",);
-        assert_eq!(
-            peer_sites, skip_sites,
-            "every Go peer access must be paired with a skip announcement",
+        assert!(peer_sites > 0, "no interop scenario consumes the peers",);
+        assert!(
+            skip_sites >= peer_sites,
+            "a peer access is missing its skip announcement: {peer_sites} peer sites vs {skip_sites} skip sites",
         );
     }
 

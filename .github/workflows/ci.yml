@@ -211,7 +211,14 @@ jobs:
         env:
           SSH3_GO_REPO: ${{ github.workspace }}/ssh3-go
           SSH3_C_REPO: ${{ github.workspace }}/ssh3-c
-        run: cargo test -p ssh3-client --locked
+        # The peers are provisioned above and both reference builds are
+        # blocking, so a `skipping:` line here means the matrix silently
+        # shrank: the step captures the test log and turns any skip into a
+        # red build (the U2 finding of the audit of 2026-12-12).
+        run: |
+          cargo test -p ssh3-client --locked > test-interop.log
+          cat test-interop.log
+          ! grep -q "skipping:" test-interop.log
 
   audit:
     name: audit
