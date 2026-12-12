@@ -631,6 +631,7 @@ pub(crate) async fn authorize_request(
 }
 
 #[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod crypt_contract_tests {
     use super::{default_password_verifier, password_within_crypt_contract, stored_hash_usable};
 
@@ -662,11 +663,12 @@ mod crypt_contract_tests {
     #[tokio::test]
     async fn the_over_boundary_password_refuses_at_the_verifier() {
         let verdict =
-            default_password_verifier("nobody-for-this-test", &"a".repeat(257).as_str()).unwrap();
+            default_password_verifier("nobody-for-this-test", "a".repeat(257).as_str()).unwrap();
         assert!(!verdict);
     }
 }
 
+#[cfg(test)]
 mod constant_time_eq_tests {
     use super::constant_time_eq;
 

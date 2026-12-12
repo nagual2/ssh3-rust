@@ -12,7 +12,7 @@ Legend for the platform columns: `yes` = implemented, `-` = not implemented / N/
 | `-4` | `--ipv4-only` (Rust) | flag | false | yes | yes (`-4`) | yes | all three |
 | `-6` | `--ipv6-only` (Rust) | flag | false | yes | yes (`-6`) | yes | all three |
 | `-A` | `--forward-agent` | flag | false | yes | yes | yes | all three |
-| `-C` | - | string (codec/none) | "" | yes | yes | - | missing in Rust |
+| `-C` | - | string (codec/none) | "" (full ladder) | yes | yes | yes (`none`/`zstd`/`deflate`/`lz4`) | all three |
 | `-D` | - | spec (repeatable) | none | yes | yes | yes | all three |
 | `-F` | `--ssh-config` (Rust) / `-F` (Go,C) | path | "" | yes | yes | yes | all three (long name differs) |
 | `-J` | `--jump` / `--proxy-jump` | destination | "" | yes | yes | yes | all three |

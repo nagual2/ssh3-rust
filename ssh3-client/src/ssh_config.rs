@@ -278,7 +278,7 @@ impl SshConfig {
                 continue;
             }
             for (key, value) in &section.entries {
-                if crate::fold_option_key(&key) == crate::fold_option_key(keyword) {
+                if crate::fold_option_key(key) == crate::fold_option_key(keyword) {
                     values.push(value.as_str());
                 }
             }
@@ -307,7 +307,7 @@ fn first_value<'a>(section: &'a SshConfigSection, keyword: &str) -> Option<&'a s
     section
         .entries
         .iter()
-        .find(|(key, _)| crate::fold_option_key(&key) == crate::fold_option_key(keyword))
+        .find(|(key, _)| crate::fold_option_key(key) == crate::fold_option_key(keyword))
         .map(|(_, value)| value.as_str())
 }
 

@@ -36,9 +36,11 @@
 
 NG-2 (256-граница + поле `x`), NG-3 (ConnectTimeout), NG-4 (`-C`), NG-5 (SSHFP-vouch re-pin, S/M — тест `host_key.rs:627` пинует текущий отказ, канон 2.4), NG-11 (dial-walk + bare-IPv6, S/M), NG-19 (`-o`-фолдинг, S). Сумма ≈ S×6 — отдельная микро-волна `wave/r13-tails` перед/вместе с N1.
 
-## 3. Исключение-кандидат (решение владельца)
+## 3. Исключение (вердикт владельца 2026-12-12)
 
-**Windows root program** (Go R7-T3, `cmd/rootprogram.go` 1228 строк + AuthRoot STL/Disallowed STL testdata): отсутствует даже в C (§10 T3 не начат); для rustls/webpki стека — отдельное решение о нужности. Остаток NG-15 (bootstrap + AIA chase) переносится N6 без него.
+**Windows root program** (Go R7-T3, `cmd/rootprogram.go` 1228 строк + AuthRoot STL/Disallowed STL testdata): отсутствует даже в C (§10 T3 не начат); для rustls/webpki стека — осознанное исключение трека N. Остаток NG-15 (bootstrap + AIA chase) переносится N6 без него.
+
+**A7 (аудит 2026-10): passwd-lookup до верификации** — остаётся **как в Go** (паритетная поза, вердикт 2026-12-12): перенос после auth — семантическое усиление, ломающее паритет поведения на сетевом NSS; компенсации уже в дереве (DoS-слоты, pre-auth таймаут, const-time).
 
 ## 4. Пины трёхсторонней матрицы (решение §9.3 №2)
 

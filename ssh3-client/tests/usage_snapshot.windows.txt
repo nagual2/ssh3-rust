@@ -97,6 +97,8 @@ Options:
           Ask the server to bind a port and forward it to a local target: [bind_address:]bind_port[/udp]:target_host:target_port
   -D <SPEC>
           Forward a local SOCKS5 proxy to the remote host: [bind_address:]port
+  -C [<CODEC>]
+          The compression announce of the version string: the bare `-C` keeps the whole ladder (zstd, deflate, lz4), `none` drops the announce and a known codec narrows it
       --handshake-idle-timeout <DURATION>
           The timeout of the QUIC handshake
       --max-idle-timeout <DURATION>
