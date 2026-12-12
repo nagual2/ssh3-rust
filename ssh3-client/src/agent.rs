@@ -244,7 +244,8 @@ impl Write for AgentStream {
 
 /// The client side of a Windows named pipe, opened with the flags of the
 /// dial of the Go reference (`winio.DialPipe`): the security quality of
-/// service is pinned so a squatted pipe cannot impersonate the client.
+/// service is pinned with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`,
+/// so a squatted pipe cannot impersonate the client.
 #[cfg(windows)]
 struct NamedPipeStream {
     handle: windows_sys::Win32::Foundation::HANDLE,
@@ -258,7 +259,9 @@ impl NamedPipeStream {
     /// reference does: a retry every 10 ms within a 2 s deadline.
     fn connect(pipe_name: &str) -> io::Result<Self> {
         use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+        };
 
         let pipe_name_utf16: Vec<u16> =
             pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
@@ -274,7 +277,7 @@ impl NamedPipeStream {
                     0,
                     std::ptr::null(),
                     OPEN_EXISTING,
-                    windows_sys::Win32::Storage::FileSystem::SECURITY_SQOS_PRESENT,
+                    SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                     std::ptr::null_mut(),
                 )
             };
