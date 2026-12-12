@@ -661,7 +661,8 @@ mod crypt_contract_tests {
     /// the shadow lookup — any username, the verdict is a failed auth.
     #[tokio::test]
     async fn the_over_boundary_password_refuses_at_the_verifier() {
-        let verdict = default_password_verifier("nobody-for-this-test", &"a".repeat(257).as_str()).unwrap();
+        let verdict =
+            default_password_verifier("nobody-for-this-test", &"a".repeat(257).as_str()).unwrap();
         assert!(!verdict);
     }
 }

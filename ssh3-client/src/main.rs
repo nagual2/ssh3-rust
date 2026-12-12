@@ -10,13 +10,14 @@ use ssh3_client::{
     Ssh3AgentSelection, Ssh3ClientConfig, Ssh3ClientError, Ssh3DynamicForwardSpec, Ssh3IpFamily,
     Ssh3KnownHostsTrust, Ssh3LocalForwardSpec, Ssh3OidcConfig, Ssh3PtyPolicy,
     Ssh3ReverseForwardSpec, Ssh3SessionRequest, Ssh3StrictHostKeyChecking, Ssh3TransferOptions,
-    Ssh3TransferPlan, Ssh3TrustStrategy, SshConfig, default_known_hosts_path,
-    default_ssh_config_path, diag_error, diag_info, exit_code_for_exit_signal,
-    is_remote_transfer_spec, load_certificates, load_ssh_config, parse_duration,
-    parse_dynamic_forward_spec, parse_escape_char, parse_legacy_forward_spec,
+    Ssh3TransferPlan, Ssh3TrustStrategy, SshConfig, bare_ipv6_operand, default_known_hosts_path,
+    default_ssh_config_path, diag_error, diag_info, exit_code_for_exit_signal, fold_option_key,
+    is_remote_transfer_spec, load_certificates, load_ssh_config, parse_connect_timeout_keyword,
+    parse_duration, parse_dynamic_forward_spec, parse_escape_char, parse_legacy_forward_spec,
     parse_local_forward_spec, parse_remote_transfer_spec, parse_reverse_forward_spec,
-    read_config_text, resolve_strict_host_key_checking, run_file_transfer, run_forwards_only,
-    run_session_stdio,
+    read_config_text, resolve_compress_announce, resolve_connect_timeout,
+    resolve_strict_host_key_checking, run_file_transfer, run_forwards_only, run_session_stdio,
+    user_agent_with_compress_announce,
 };
 
 /// The body of the reference `--oidc-config` json file.
@@ -392,6 +393,12 @@ struct Cli {
     #[arg(short = 'D', value_name = "SPEC")]
     dynamic_forward: Vec<String>,
 
+    /// The compression announce of the version string: the bare `-C`
+    /// keeps the whole ladder (zstd, deflate, lz4), `none` drops the
+    /// announce and a known codec narrows it.
+    #[arg(short = 'C', num_args = 0..=1, default_missing_value = "", value_name = "CODEC")]
+    compress: Option<String>,
+
     /// The timeout of the QUIC handshake.
     #[arg(long, value_name = "DURATION")]
     handshake_idle_timeout: Option<String>,
@@ -435,6 +442,7 @@ struct OptionOverrides {
     control_path: Option<String>,
     control_persist: Option<String>,
     verify_host_key_dns: Option<ssh3_client::sshfp::VerifyHostKeyDns>,
+    connect_timeout: Option<String>,
 }
 
 /// Parses the `-o KEY=VALUE` options.
@@ -449,7 +457,7 @@ fn parse_options(options: &[String]) -> Result<OptionOverrides, clap::Error> {
             Some((key, value)) => (key.trim().to_string(), value.trim().to_string()),
             None => (option.trim().to_string(), String::new()),
         };
-        match key.to_ascii_lowercase().as_str() {
+        match fold_option_key(&key).as_str() {
             "requesttty" => {
                 overrides.request_tty = Some(
                     Ssh3PtyPolicy::parse(&value)
@@ -470,6 +478,13 @@ fn parse_options(options: &[String]) -> Result<OptionOverrides, clap::Error> {
                     parse_escape_char(&value)
                         .map_err(|err| cli_error(ErrorKind::ValueValidation, err.to_string()))?,
                 );
+            }
+            "connecttimeout" => {
+                // The value is validated right away: a typo must cost a
+                // process start, like the other option values do.
+                parse_connect_timeout_keyword(&value)
+                    .map_err(|err| cli_error(ErrorKind::ValueValidation, err))?;
+                overrides.connect_timeout = Some(value);
             }
             "stricthostkeychecking" => {
                 // The value is checked right away: a typo must cost a process
@@ -622,6 +637,7 @@ struct SshConfigValues {
     control_path: Option<String>,
     control_persist: Option<String>,
     verify_host_key_dns: Option<String>,
+    connect_timeout: Option<String>,
     port: Option<u16>,
     identity_files: Vec<String>,
 }
@@ -672,6 +688,7 @@ fn ssh_config_values(
         control_path: None,
         control_persist: None,
         verify_host_key_dns: None,
+        connect_timeout: None,
         port: None,
         identity_files: Vec::new(),
     };
@@ -744,6 +761,13 @@ fn ssh_config_values(
         ssh3_client::sshfp::VerifyHostKeyDns::parse(&value)
             .map_err(|err| cli_error(ErrorKind::ValueValidation, err))?;
         values.verify_host_key_dns = Some(value);
+    }
+    if let Some(value) = get("ConnectTimeout") {
+        // The value is validated right away: a typo must cost a process
+        // start, like the other keyword values do.
+        parse_connect_timeout_keyword(&value)
+            .map_err(|err| cli_error(ErrorKind::ValueValidation, err))?;
+        values.connect_timeout = Some(value);
     }
     if let Some(value) = get("Port") {
         // The value is checked right away: a typo must cost a process start
@@ -879,6 +903,15 @@ fn build_config(cli: Cli) -> Result<ClientPlan, clap::Error> {
     } else {
         format!("https://{url}")
     };
+    // The bare IPv6 operand tears at the first colon (the C canon
+    // 35b2e64): the honest refusal names the bracketed form before the
+    // URL parse turns it into a misleading resolve error.
+    if bare_ipv6_operand(&url) {
+        return Err(cli_error(
+            ErrorKind::ValueValidation,
+            "the bare IPv6 rides the bracketed form: user@[addr]:port",
+        ));
+    }
     let url = url.parse::<Uri>().map_err(|err| {
         cli_error(
             ErrorKind::ValueValidation,
@@ -1375,6 +1408,22 @@ fn build_connection_config(
         "SSH3_HANDSHAKE_IDLE_TIMEOUT",
         DEFAULT_HANDSHAKE_IDLE_TIMEOUT,
     )?;
+    // The ConnectTimeout keyword of the ssh2 canon: the `-o` value wins
+    // over the ssh_config one, the default of 30 s bounds the whole setup
+    // of the connection, `0` removes the deadline.
+    config.connect_timeout = resolve_connect_timeout(
+        overrides.connect_timeout.as_deref(),
+        ssh_config_values.connect_timeout.as_deref(),
+    )
+    .map_err(|err| cli_error(ErrorKind::ValueValidation, err))?;
+    // The `-C` value resolves into the `compress=` announce of the version
+    // string (the canon `ResolveCompressAnnounce` of the reference).
+    config.user_agent = user_agent_with_compress_announce(
+        &config.user_agent,
+        resolve_compress_announce(cli.compress.as_deref())
+            .map_err(|err| cli_error(ErrorKind::ValueValidation, err))?
+            .as_deref(),
+    );
     config.max_idle_timeout = resolve_timeout(
         cli.max_idle_timeout.as_deref(),
         "SSH3_MAX_IDLE_TIMEOUT",

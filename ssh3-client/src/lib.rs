@@ -123,6 +123,129 @@ pub use transfer::{
 pub const SSH3_CLIENT_VERSION_STRING: &str = SSH3_VERSION_STRING;
 
 const DEFAULT_USER_AGENT: &str = SSH3_VERSION_STRING;
+
+/// The setup deadline of the connection (the `ConnectTimeout` keyword of
+/// the ssh2 canon, the R13 wave of the reference): UDP has no «connection
+/// refused», so an unreachable server would otherwise hang the client
+/// until the QUIC handshake idle timeout. The default of 30 s follows the
+/// fork and the C client; `0` removes the deadline and a day is the
+/// accepted maximum, so a typo cannot park the client for weeks.
+pub const DEFAULT_CONNECT_TIMEOUT_SECONDS: u64 = 30;
+pub const MAX_CONNECT_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
+
+/// The per-address connect cap of the resolver walk (the C canon
+/// `6381b32`): a black-hole address must not eat the budget of the
+/// reachable one.
+pub const DIAL_CONNECT_CAP: Duration = Duration::from_secs(5);
+
+/// Folds the spelling of an option or a keyword name: the case falls and
+/// the `-`/`_` separators drop, so `ConnectTimeout`, `connect-timeout` and
+/// `CONNECT_TIMEOUT` are one keyword (the `-o` folding of the C client,
+/// NG-19 of PARITY-NG).
+pub fn fold_option_key(key: &str) -> String {
+    key.chars()
+        .filter(|character| *character != '-' && *character != '_')
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+/// Parses the value of the `ConnectTimeout` keyword: a number of seconds
+/// in the `0..=86400` range, `0` meaning «no setup deadline».
+pub fn parse_connect_timeout_keyword(value: &str) -> Result<u64, String> {
+    let value = value.trim();
+    let seconds = value
+        .parse::<i64>()
+        .map_err(|_| format!("invalid ConnectTimeout value {value:?}: not a number of seconds"))?;
+    if seconds < 0 || seconds > MAX_CONNECT_TIMEOUT_SECONDS as i64 {
+        return Err(format!(
+            "invalid ConnectTimeout value {value:?}: want 0 (no deadline) or 1..{MAX_CONNECT_TIMEOUT_SECONDS} seconds"
+        ));
+    }
+    Ok(seconds as u64)
+}
+
+/// Resolves the setup deadline by the ssh2 precedence: the `-o` value wins
+/// over the ssh_config one (an explicit `0` removes the deadline), a
+/// non-empty ssh_config value parses, and the 30 s default fills what is
+/// left.
+pub fn resolve_connect_timeout(
+    option: Option<&str>,
+    config_value: Option<&str>,
+) -> Result<Option<Duration>, String> {
+    let value = match option {
+        Some(value) => Some(value),
+        None => match config_value {
+            Some(value) if !value.trim().is_empty() => Some(value),
+            _ => None,
+        },
+    };
+    match value {
+        Some(value) => parse_connect_timeout_keyword(value).map(|seconds| {
+            if seconds == 0 {
+                None
+            } else {
+                Some(Duration::from_secs(seconds))
+            }
+        }),
+        None => Ok(Some(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECONDS))),
+    }
+}
+
+/// Resolves the `-C` value into the `compress=` announce of the version
+/// string (the `ResolveCompressAnnounce` of the reference): the bare flag
+/// and the empty value announce the whole built-in ladder, `none` drops
+/// the announce, a known codec narrows it, an unknown name refuses.
+pub fn resolve_compress_announce(flag: Option<&str>) -> Result<Option<String>, String> {
+    let name = flag.unwrap_or("").trim().to_ascii_lowercase();
+    match name.as_str() {
+        "" => Ok(Some("zstd,deflate,lz4".to_string())),
+        "none" => Ok(None),
+        "zstd" | "deflate" | "lz4" => Ok(Some(name)),
+        other => Err(format!(
+            "unknown compression codec: {other} (the known ones: zstd, deflate, lz4)"
+        )),
+    }
+}
+
+/// Rewrites the `compress=` field of a version string per the announce:
+/// the announce replaces the field, and the dropped announce removes the
+/// field entirely.
+pub fn user_agent_with_compress_announce(base: &str, announce: Option<&str>) -> String {
+    let head = match base.split_once(" compress=") {
+        Some((head, _)) => head,
+        None => return base.to_string(),
+    };
+    match announce {
+        Some(list) => format!("{head} compress={list}"),
+        None => head.to_string(),
+    }
+}
+
+/// Classifies the authority of a destination operand as the bare
+/// (unbracketed) IPv6 literal (the C canon `35b2e64`): the first colon
+/// outside the brackets with another colon in the remainder — the host
+/// cuts at the first label and the dial would fail with a misleading
+/// resolve error unless the client refuses early.
+pub fn bare_ipv6_operand(operand: &str) -> bool {
+    let authority = operand
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let authority = match authority.rsplit_once('@') {
+        Some((_, rest)) => rest,
+        None => authority,
+    };
+    let authority = match authority.find('/') {
+        Some(index) => &authority[..index],
+        None => authority,
+    };
+    if authority.starts_with('[') {
+        return false;
+    }
+    match authority.split_once(':') {
+        Some((_, rest)) => rest.contains(':'),
+        None => false,
+    }
+}
 const DEFAULT_OIDC_SCOPE: &str = "openid email";
 const OIDC_CALLBACK_PATH: &str = "/ssh";
 
@@ -275,6 +398,11 @@ pub struct Ssh3ClientConfig {
     /// The escape character of the interactive escape sequences; zero disables
     /// them.
     pub escape_char: u8,
+    /// The setup deadline of the whole connection (the `ConnectTimeout`
+    /// keyword of the ssh2 canon): it bounds the resolver walk — each
+    /// address rides the walk cap within it — and the handshake rides the
+    /// same budget; `None` removes the deadline.
+    pub connect_timeout: Option<Duration>,
     /// The timeout of the QUIC handshake.
     pub handshake_idle_timeout: Duration,
     /// The timeout of an idle QUIC connection.
@@ -346,6 +474,7 @@ impl Ssh3ClientConfig {
             pty_policy: Ssh3PtyPolicy::Auto,
             term_type: None,
             escape_char: DEFAULT_ESCAPE_CHAR,
+            connect_timeout: Some(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECONDS)),
             handshake_idle_timeout: DEFAULT_HANDSHAKE_IDLE_TIMEOUT,
             max_idle_timeout: DEFAULT_MAX_IDLE_TIMEOUT,
             keep_alive_interval: Some(DEFAULT_KEEP_ALIVE_INTERVAL),
@@ -579,6 +708,9 @@ pub enum Ssh3ClientError {
     ExitSignal(Ssh3ExitSignalRequest),
     /// The QUIC handshake did not finish within the handshake timeout.
     HandshakeTimeout(Duration),
+    /// The setup deadline of the whole walk (the `ConnectTimeout`) expired
+    /// with no address connected.
+    ConnectTimeout(Duration),
     /// The certificate of the server was refused by the known_hosts check.
     HostKeyRejected(String),
     /// The SSHFP records published for the host do not match the
@@ -664,6 +796,11 @@ impl fmt::Display for Ssh3ClientError {
             Self::HandshakeTimeout(timeout) => {
                 write!(f, "the QUIC handshake timed out after {timeout:?}")
             }
+            Self::ConnectTimeout(timeout) => write!(
+                f,
+                "the connection setup timed out (ConnectTimeout = {}s): no address connected in the budget",
+                timeout.as_secs()
+            ),
             Self::HostKeyRejected(message) => write!(f, "{message}"),
             Self::SshfpMismatch { host } => write!(
                 f,
@@ -720,6 +857,7 @@ impl std::error::Error for Ssh3ClientError {
             Self::ConflictingAuthenticationMethods => None,
             Self::ExitSignal(_) => None,
             Self::HandshakeTimeout(_) => None,
+            Self::ConnectTimeout(_) => None,
             Self::HostKeyRejected(_) => None,
             Self::KnownHosts(err) => Some(err),
             Self::ReverseForwardRefused { .. } => None,
@@ -2075,6 +2213,11 @@ async fn connect_direct_with_browser_opener(
         .clone()
         .or_else(|| config.target_url.host().map(str::to_string))
         .unwrap_or_default();
+    // The walk budget of the `ConnectTimeout` keyword: it bounds the whole
+    // resolver walk; `None` rides the per-address cap alone.
+    let walk_deadline = config
+        .connect_timeout
+        .map(|timeout| tokio::time::Instant::now() + timeout);
     let mut last_error: Option<Ssh3ClientError> = None;
     let mut connection = None;
     let mut active_endpoint = None;
@@ -2086,8 +2229,20 @@ async fn connect_direct_with_browser_opener(
             quinn::Endpoint::new(endpoint_config.clone(), None, socket, runtime.clone())
                 .map_err(Ssh3ClientError::Io)?;
         endpoint.set_default_client_config(quinn_config.clone());
+        // The setup budget of the address: the cap of the resolver walk
+        // (the C canon 6381b32 — a black-hole address must not eat the
+        // budget of the reachable one), bounded by the remaining
+        // ConnectTimeout of the whole walk and by the handshake idle
+        // timeout of the transport.
+        let walk_remaining = walk_deadline
+            .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
+        let address_cap = match walk_remaining {
+            Some(remaining) => remaining.min(DIAL_CONNECT_CAP),
+            None => DIAL_CONNECT_CAP,
+        };
+        let setup_timeout = address_cap.min(config.handshake_idle_timeout);
         let established = match tokio::time::timeout(
-            config.handshake_idle_timeout,
+            setup_timeout,
             endpoint
                 .connect(*remote_addr, &server_name)
                 .map_err(Ssh3ClientError::Connect)?,
@@ -2109,11 +2264,9 @@ async fn connect_direct_with_browser_opener(
             Err(_) => {
                 crate::diag_info!(
                     "ssh3: the address {remote_addr} did not complete the handshake in {}s, trying the next address",
-                    config.handshake_idle_timeout.as_secs()
+                    setup_timeout.as_secs()
                 );
-                last_error = Some(Ssh3ClientError::HandshakeTimeout(
-                    config.handshake_idle_timeout,
-                ));
+                last_error = Some(Ssh3ClientError::HandshakeTimeout(setup_timeout));
                 None
             }
         };
@@ -2124,6 +2277,16 @@ async fn connect_direct_with_browser_opener(
         }
     }
     let Some(connection) = connection else {
+        // The walk budget of the `ConnectTimeout` expired with no address
+        // connected: the honest verdict names the keyword, the transport
+        // errors of the addresses stay in the diagnostics.
+        if config.connect_timeout.is_some()
+            && walk_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            return Err(Ssh3ClientError::ConnectTimeout(
+                config.connect_timeout.unwrap_or_default(),
+            ));
+        }
         return Err(last_error.ok_or_else(|| {
             Ssh3ClientError::Io(io::Error::other("the target resolved to no address"))
         })?);
@@ -5736,6 +5899,115 @@ mod tests {
         "run_c_client",
         "spawn_c_client_forwarder",
     ];
+
+    use super::{
+        DEFAULT_CONNECT_TIMEOUT_SECONDS, DEFAULT_USER_AGENT, MAX_CONNECT_TIMEOUT_SECONDS,
+        bare_ipv6_operand, fold_option_key, parse_connect_timeout_keyword,
+        resolve_compress_announce, resolve_connect_timeout, user_agent_with_compress_announce,
+    };
+
+    /// The ConnectTimeout keyword parses the ssh2 shape: seconds in the
+    /// `0..=86400` range, `0` meaning «no deadline», the garbage and the
+    /// over-max refusing with the named keyword.
+    #[test]
+    fn the_connect_timeout_keyword_parses_the_ssh2_shape() {
+        assert_eq!(parse_connect_timeout_keyword("0").unwrap(), 0);
+        assert_eq!(parse_connect_timeout_keyword(" 30 ").unwrap(), 30);
+        assert_eq!(
+            parse_connect_timeout_keyword("86400").unwrap(),
+            MAX_CONNECT_TIMEOUT_SECONDS
+        );
+        assert!(parse_connect_timeout_keyword("abc").is_err());
+        assert!(parse_connect_timeout_keyword("-1").is_err());
+        assert!(parse_connect_timeout_keyword("86401").is_err());
+    }
+
+    /// The precedence of the setup deadline: the `-o` value wins even when
+    /// it is the `0` (the deadline removed), the ssh_config value parses,
+    /// the default of 30 s fills what is left.
+    #[test]
+    fn the_connect_timeout_resolution_follows_the_ssh2_precedence() {
+        assert_eq!(
+            resolve_connect_timeout(Some("0"), Some("120")).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_connect_timeout(Some("600"), None).unwrap(),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(
+            resolve_connect_timeout(None, Some("120")).unwrap(),
+            Some(Duration::from_secs(120))
+        );
+        assert!(resolve_connect_timeout(None, Some("garbage")).is_err());
+        assert_eq!(
+            resolve_connect_timeout(None, None).unwrap(),
+            Some(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECONDS))
+        );
+    }
+
+    /// The option-key folding makes the three spellings of a keyword one
+    /// name: the case falls, the `-` and `_` separators drop.
+    #[test]
+    fn the_option_key_folds_the_case_and_the_separators() {
+        assert_eq!(fold_option_key("ConnectTimeout"), "connecttimeout");
+        assert_eq!(fold_option_key("connect-timeout"), "connecttimeout");
+        assert_eq!(fold_option_key("CONNECT_TIMEOUT"), "connecttimeout");
+        assert_eq!(
+            fold_option_key("StrictHostKeyChecking"),
+            fold_option_key("strict_host_key_checking")
+        );
+    }
+
+    /// The `-C` value resolves into the announce of the reference: the
+    /// bare flag keeps the whole ladder, `none` drops the announce, a
+    /// known codec narrows it, an unknown name refuses.
+    #[test]
+    fn the_compress_flag_resolves_into_the_announce() {
+        assert_eq!(
+            resolve_compress_announce(None).unwrap(),
+            Some("zstd,deflate,lz4".to_string())
+        );
+        assert_eq!(
+            resolve_compress_announce(Some("")).unwrap(),
+            Some("zstd,deflate,lz4".to_string())
+        );
+        assert_eq!(resolve_compress_announce(Some("none")).unwrap(), None);
+        assert_eq!(
+            resolve_compress_announce(Some("ZSTD")).unwrap(),
+            Some("zstd".to_string())
+        );
+        assert!(resolve_compress_announce(Some("brotli")).is_err());
+    }
+
+    /// The announce rewrites the version string: the field is replaced,
+    /// the dropped announce removes the field, a string without the field
+    /// rides unchanged.
+    #[test]
+    fn the_user_agent_rewrites_the_compress_field() {
+        let base = DEFAULT_USER_AGENT;
+        let narrowed = user_agent_with_compress_announce(base, Some("zstd"));
+        assert!(narrowed.ends_with("compress=zstd"));
+        let dropped = user_agent_with_compress_announce(base, None);
+        assert!(!dropped.contains("compress="));
+        assert_eq!(
+            user_agent_with_compress_announce("SSH 3.0 plain", Some("lz4")),
+            "SSH 3.0 plain"
+        );
+    }
+
+    /// The bare-IPv6 classification of the C canon: the unbracketed
+    /// literal tears at the first colon, the bracketed form and the plain
+    /// hosts do not classify.
+    #[test]
+    fn the_bare_ipv6_operand_classifies_the_bracket_form() {
+        assert!(bare_ipv6_operand("2001:db8::1:443/p"));
+        assert!(bare_ipv6_operand("user@2001:db8::1:443/p"));
+        assert!(!bare_ipv6_operand("user@[2001:db8::1]:443/p"));
+        assert!(!bare_ipv6_operand("example.org:443/p"));
+        assert!(!bare_ipv6_operand("127.0.0.1:443/p"));
+        assert!(!bare_ipv6_operand("https://example.org/ssh3-term"));
+    }
 
     /// Guards the interop skip protocol.
     ///
