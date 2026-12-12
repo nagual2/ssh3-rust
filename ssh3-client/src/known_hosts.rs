@@ -17,6 +17,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -263,17 +264,33 @@ pub fn replace_known_host(
     kept.push_str(&new_line);
     kept.push('\n');
 
-    let temp = path.with_extension("tmp");
+    let temp = unique_temp_sibling(path);
     write_private_file(&temp, kept.as_bytes())?;
     fs::rename(&temp, path)?;
     Ok(())
+}
+
+/// Builds a unique sibling path of the target: the pid and the wall clock
+/// name the temporary file, so a stale `*.tmp` of a crashed run can never
+/// collide (the A-3 finding of the audit of 2026-12-12) and two racing
+/// replacements of the same file each get their own. The `write_private_file`
+/// of the replacement opens it exclusively (`create_new`), so a name that is
+/// somehow already taken refuses the rewrite instead of overwriting.
+fn unique_temp_sibling(path: &Path) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_nanos())
+        .unwrap_or(0);
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{}.{}.tmp", std::process::id(), nanos));
+    PathBuf::from(name)
 }
 
 /// Writes a payload to a file that only the user reads: the state files of
 /// the client hold the pinned certificates.
 fn write_private_file(path: &Path, payload: &[u8]) -> Result<(), Ssh3KnownHostsError> {
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -348,7 +365,7 @@ fn create_state_directory(path: &Path) -> Result<(), Ssh3KnownHostsError> {
 mod tests {
     use super::{
         HostCertificateStatus, KnownHosts, append_known_host, canonical_host_key,
-        certificate_fingerprint, default_known_hosts_path,
+        certificate_fingerprint, default_known_hosts_path, replace_known_host,
     };
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -364,6 +381,40 @@ mod tests {
             .self_signed(&key)
             .expect("the certificate can be signed");
         CertificateDer::from(certificate.der().to_vec())
+    }
+
+    /// The temporary file of a replacement carries a unique name: a stale
+    /// `known_hosts.tmp` of a crashed run survives the replacement untouched
+    /// (the old code rode that exact shared name), the rewrite itself uses
+    /// an exclusive unique sibling and leaves nothing behind (the A-3
+    /// finding of the audit of 2026-12-12).
+    #[test]
+    fn the_replacement_temp_file_is_unique_and_exclusive() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("known_hosts");
+        std::fs::write(&path, "oldhost cert-type old\n").unwrap();
+
+        // The stale temp of a crashed run under the old shared name.
+        let stale = path.with_extension("tmp");
+        std::fs::write(&stale, b"stale").unwrap();
+
+        let certificate = self_signed_certificate("servera.ssh3");
+        replace_known_host(&path, "newhost", &certificate).unwrap();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("newhost"), "{content}");
+        assert_eq!(std::fs::read(&stale).unwrap(), b"stale");
+        let leftovers: Vec<String> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert_eq!(
+            leftovers,
+            vec!["known_hosts.tmp".to_string()],
+            "only the stale file may remain: {leftovers:?}"
+        );
     }
 
     #[test]
