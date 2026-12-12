@@ -62,6 +62,13 @@ const CREATED_FILE_MODE: u32 = 0o644;
 #[cfg(unix)]
 const CREATED_DIRECTORY_MODE: u32 = 0o755;
 
+/// The ceiling of a single SFTP read: the `maxMsgLength` of the pkg/sftp
+/// reference (256 KiB, `packet.go`). The framing of the reference cannot
+/// deliver a longer read at all, so the ceiling repeats the effective bound
+/// of the reference on a wire that carries no packet-length limit of its own
+/// (the A-5 finding of the audit of 2026-12-12).
+const SFTP_MAX_READ_LEN: u32 = 256 * 1024;
+
 /// The failures of the SFTP subsystem.
 ///
 /// The type is the error of the SFTP handler: every failure is reported to
@@ -523,6 +530,7 @@ impl Handler for SftpHandler {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
+        let len = len.min(SFTP_MAX_READ_LEN);
         let file = self.file_mut(&handle)?;
         let mut buffer = vec![0u8; len as usize];
         file.seek(std::io::SeekFrom::Start(offset)).await?;
@@ -901,4 +909,43 @@ pub(crate) async fn serve_sftp_in_process(
     done.wait().await;
     let _ = channel.close().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A read longer than the canon of the reference (`maxMsgLength`, the
+    /// 256 KiB of pkg/sftp `packet.go`) allocates no more than the canon: the
+    /// framing of the reference cannot even deliver such a packet, so this
+    /// wire carries the clamp instead and a client loops on the short read
+    /// (A-5 of the audit of 2026-12-12). The scenario reads a 300 KiB file
+    /// with a 300 KiB length: the reply stays at the canon.
+    #[tokio::test]
+    async fn the_read_length_clamps_at_the_reference_canon() {
+        let directory = tempfile::tempdir().unwrap();
+        let jail = SftpJail::new(directory.path().to_path_buf(), false).unwrap();
+        let mut handler = SftpHandler::new(jail, None);
+
+        let payload = vec![0xABu8; 300_000];
+        std::fs::write(directory.path().join("payload.bin"), &payload).unwrap();
+
+        let handle = handler
+            .open(
+                1,
+                "payload.bin".to_string(),
+                OpenFlags::READ,
+                FileAttributes::default(),
+            )
+            .await
+            .unwrap();
+
+        let data = handler.read(2, handle.handle, 0, 300_000).await.unwrap();
+        assert!(
+            data.data.len() <= SFTP_MAX_READ_LEN as usize,
+            "the read of 300_000 bytes came back as {} bytes",
+            data.data.len()
+        );
+        assert_eq!(&data.data[..], &payload[..data.data.len()]);
+    }
 }
