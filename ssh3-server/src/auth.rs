@@ -386,14 +386,15 @@ pub(crate) fn password_auth_available(config: &Ssh3ServerConfig) -> bool {
 /// The stored hash is used as the salt for `crypt(3)`, exactly as the
 /// classic Unix tools do. Accounts whose hash is locked (`!` or `*` prefix)
 /// never authenticate.
-#[cfg(target_os = "linux")]
 /// The password boundary of the crypt contract (the reference hardening,
 /// `maxCryptPassword` of `util/unix_util/linux_user.go`): a password above
 /// it never reaches the crypt — no honest credential rides that far.
+#[cfg(target_os = "linux")]
 const MAX_CRYPT_PASSWORD: usize = 256;
 
 /// The password shape that may reach the crypt: non-empty and within the
 /// contract boundary. The gate runs before any shadow lookup.
+#[cfg(target_os = "linux")]
 fn password_within_crypt_contract(password: &[u8]) -> bool {
     !password.is_empty() && password.len() <= MAX_CRYPT_PASSWORD
 }
@@ -403,6 +404,7 @@ fn password_within_crypt_contract(password: &[u8]) -> bool {
 /// the empty field of a passwordless account, the `*` of the disabled
 /// login, the `!` prefix of the locked one (`!!` rides the prefix) and the
 /// `x` of a hash that lives in a shadow file that was not fetched.
+#[cfg(target_os = "linux")]
 fn stored_hash_usable(stored: &[u8]) -> bool {
     if stored.is_empty() || matches!(stored[0], b'!' | b'*') {
         return false;
@@ -410,6 +412,7 @@ fn stored_hash_usable(stored: &[u8]) -> bool {
     stored != b"x"
 }
 
+#[cfg(target_os = "linux")]
 fn default_password_verifier(username: &str, password: &str) -> io::Result<bool> {
     if !password_within_crypt_contract(password.as_bytes()) {
         return Ok(false);
@@ -631,7 +634,7 @@ pub(crate) async fn authorize_request(
 }
 
 #[cfg(all(test, target_os = "linux"))]
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod crypt_contract_tests {
     use super::{default_password_verifier, password_within_crypt_contract, stored_hash_usable};
 
