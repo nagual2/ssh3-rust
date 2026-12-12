@@ -387,7 +387,33 @@ pub(crate) fn password_auth_available(config: &Ssh3ServerConfig) -> bool {
 /// classic Unix tools do. Accounts whose hash is locked (`!` or `*` prefix)
 /// never authenticate.
 #[cfg(target_os = "linux")]
+/// The password boundary of the crypt contract (the reference hardening,
+/// `maxCryptPassword` of `util/unix_util/linux_user.go`): a password above
+/// it never reaches the crypt — no honest credential rides that far.
+const MAX_CRYPT_PASSWORD: usize = 256;
+
+/// The password shape that may reach the crypt: non-empty and within the
+/// contract boundary. The gate runs before any shadow lookup.
+fn password_within_crypt_contract(password: &[u8]) -> bool {
+    !password.is_empty() && password.len() <= MAX_CRYPT_PASSWORD
+}
+
+/// The stored-hash gate (the `hashUsable` of the reference): the shadow
+/// records that do not encode a password refuse before any crypt call —
+/// the empty field of a passwordless account, the `*` of the disabled
+/// login, the `!` prefix of the locked one (`!!` rides the prefix) and the
+/// `x` of a hash that lives in a shadow file that was not fetched.
+fn stored_hash_usable(stored: &[u8]) -> bool {
+    if stored.is_empty() || matches!(stored[0], b'!' | b'*') {
+        return false;
+    }
+    stored != b"x"
+}
+
 fn default_password_verifier(username: &str, password: &str) -> io::Result<bool> {
+    if !password_within_crypt_contract(password.as_bytes()) {
+        return Ok(false);
+    }
     let username = std::ffi::CString::new(username)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "username contains NUL byte"))?;
     let password = std::ffi::CString::new(password)
@@ -420,7 +446,7 @@ fn default_password_verifier(username: &str, password: &str) -> io::Result<bool>
 
             let stored_hash = unsafe { std::ffi::CStr::from_ptr(shadow_entry.sp_pwdp) };
             let stored_bytes = stored_hash.to_bytes();
-            if stored_bytes.is_empty() || matches!(stored_bytes[0], b'!' | b'*') {
+            if !stored_hash_usable(stored_bytes) {
                 return Ok(false);
             }
 
@@ -605,6 +631,41 @@ pub(crate) async fn authorize_request(
 }
 
 #[cfg(all(test, target_os = "linux"))]
+mod crypt_contract_tests {
+    use super::{default_password_verifier, password_within_crypt_contract, stored_hash_usable};
+
+    /// The password boundary of the crypt contract: empty and over-256
+    /// refuse before the shadow lookup, the boundary value itself passes
+    /// the gate (the SSHole hardening of the reference, R13).
+    #[test]
+    fn the_password_length_rides_the_crypt_contract() {
+        assert!(!password_within_crypt_contract(b""));
+        assert!(password_within_crypt_contract(&[b'a'; 256]));
+        assert!(!password_within_crypt_contract(&[b'a'; 257]));
+    }
+
+    /// The stored-hash gate refuses the shadow records that do not encode
+    /// a password: the passwordless empty field, the disabled `*`, the
+    /// locked `!`/`!!` prefix and the unfetched `x`.
+    #[test]
+    fn the_stored_hash_gates_the_non_password_records() {
+        assert!(!stored_hash_usable(b""));
+        assert!(!stored_hash_usable(b"*"));
+        assert!(!stored_hash_usable(b"!"));
+        assert!(!stored_hash_usable(b"!!"));
+        assert!(!stored_hash_usable(b"x"));
+        assert!(stored_hash_usable(b"$6$salt$hashvalue"));
+    }
+
+    /// The over-boundary password refuses at the verifier itself, before
+    /// the shadow lookup — any username, the verdict is a failed auth.
+    #[tokio::test]
+    async fn the_over_boundary_password_refuses_at_the_verifier() {
+        let verdict = default_password_verifier("nobody-for-this-test", &"a".repeat(257).as_str()).unwrap();
+        assert!(!verdict);
+    }
+}
+
 mod constant_time_eq_tests {
     use super::constant_time_eq;
 
