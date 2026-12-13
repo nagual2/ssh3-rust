@@ -81,6 +81,10 @@ pub fn server_config_with_single_cert(
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(cert_chain, key)?;
+    // The 0-RTT shape of the N1 wave: the session tickets advertise the
+    // early data ceiling (the quinn-proto requirement — the QUIC layer
+    // applies its own packet bounds on top of it).
+    server_crypto.max_early_data_size = u32::MAX;
     server_crypto.alpn_protocols = vec![H3_ALPN.to_vec()];
     let mut config =
         ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_crypto)?));
@@ -97,11 +101,21 @@ pub fn server_config_with_single_cert(
 pub fn client_config_with_roots(
     roots: RootCertStore,
     key_log: Option<Arc<dyn rustls::KeyLog>>,
+    session_store: Option<Arc<dyn rustls::client::ClientSessionStore>>,
 ) -> Result<ClientConfig, Ssh3ConfigError> {
     let mut client_crypto = rustls::ClientConfig::builder_with_provider(tls_provider())
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    if let Some(store) = session_store {
+        // The shared store of the client process: a resumed session rides
+        // the early data (the 0-RTT wave N1) on the second and the
+        // following dials of the invocation. The early data itself rides
+        // the explicit flag of the rustls client config (quinn-proto sets
+        // it in its own constructors; this path builds the config itself).
+        client_crypto.resumption = rustls::client::Resumption::store(store);
+        client_crypto.enable_early_data = true;
+    }
     if let Some(key_log) = key_log {
         client_crypto.key_log = key_log;
     }
@@ -116,14 +130,14 @@ pub fn client_config_for_certificate(
 ) -> Result<ClientConfig, Ssh3ConfigError> {
     let mut roots = RootCertStore::empty();
     roots.add(server_certificate)?;
-    client_config_with_roots(roots, None)
+    client_config_with_roots(roots, None, None)
 }
 
 pub fn client_config_with_webpki_roots(
     key_log: Option<Arc<dyn rustls::KeyLog>>,
 ) -> Result<ClientConfig, Ssh3ConfigError> {
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    client_config_with_roots(roots, key_log)
+    client_config_with_roots(roots, key_log, None)
 }
 
 pub fn client_config_insecure(

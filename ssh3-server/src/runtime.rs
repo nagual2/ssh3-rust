@@ -141,27 +141,53 @@ pub async fn serve_endpoint_until_shutdown(
                     // the permit of the connection cap is owned by the task, so the
                     // slot is held for the whole life of the connection
                     let _connection_permit = permit;
-                    // the handshake timeout: a peer that opens a connection and
-                    // never finishes the handshake must not hold a slot forever
-                    match tokio::time::timeout(handshake_idle_timeout, incoming).await {
-                        Ok(Ok(connection)) => {
+                    // The handshake timeout: a peer that opens a connection and
+                    // never finishes the handshake must not hold a slot forever.
+                    // The 0-RTT accept (`into_0rtt`, the 0.5-RTT shape of the
+                    // N1 wave) hands the connection over before the handshake
+                    // completes — the early data of a resumed client is served
+                    // immediately — and the handshake itself keeps its own
+                    // deadline: a session that never completes it is closed at
+                    // the same timeout as before.
+                    // `accept` is synchronous; the handshake bound rides the
+                    // 0-RTT verdict below (`into_0rtt` yields the connection
+                    // immediately in the 0.5-RTT shape).
+                    match incoming.accept() {
+                        Ok(connecting) => {
+                            // unreachable per the quinn docs of the incoming
+                            // 0-RTT shape; the drop closes the connection.
+                            let (connection, zero_rtt) = match connecting.into_0rtt() {
+                                Ok(pair) => pair,
+                                Err(connecting) => {
+                                    log_info!(
+                                        "ssh3-rust-server: the incoming 0-RTT upgrade failed"
+                                    );
+                                    drop(connecting);
+                                    return;
+                                }
+                            };
                             slot.establish(&connection);
+                            tokio::spawn({
+                                let connection = connection.clone();
+                                async move {
+                                    if tokio::time::timeout(handshake_idle_timeout, zero_rtt)
+                                        .await
+                                        .is_err()
+                                    {
+                                        connection.close(1u32.into(), b"handshake timeout");
+                                    }
+                                }
+                            });
                             if let Err(err) = serve_connection(connection, config).await {
                                 if !is_benign_server_error(&err) {
                                     log_error!("ssh3-rust-server connection error: {err}");
                                 }
                             }
                         }
-                        Ok(Err(err)) => {
+                        Err(err) => {
                             if !is_benign_connection_error(&err) {
                                 log_error!("ssh3-rust-server accept error: {err}");
                             }
-                        }
-                        Err(_) => {
-                            log_info!(
-                                "ssh3-rust-server handshake timed out after {}s",
-                                handshake_idle_timeout.as_secs()
-                            );
                         }
                     }
                 });
