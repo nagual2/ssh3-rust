@@ -175,7 +175,7 @@ jobs:
       # (the location its CMakeLists.txt probes on its own) and cached.
       - name: Cache OpenSSL 3.5.9
         id: openssl
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/opt/openssl-3.5
           key: openssl-3.5.9-linux-x86_64
